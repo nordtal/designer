@@ -377,6 +377,111 @@ do
   os.remove(app.fs.joinPath(adoptium, "25", "hotspot"))
   home, err = java(clone)
   assert(home == expected, err and table.concat(err, "\n"))
+
+  -- season.update runs :resource-pack:syncReviews through the clone's
+  -- Gradle wrapper with git's folder first on PATH and the bundled gh,
+  -- and falls back to git merge --ff-only origin/main when a pre-change
+  -- clone's syncReviews exits 0 without advancing HEAD
+  do
+    local ok, lines
+    local p = season.update(clone, function(o, l) ok, lines = o, l end)
+    assert(p == nil and ok == false and lines[1]:find("gradle-wrapper.jar", 1, true))
+
+    local origin2 = app.fs.joinPath(tmp, "update-origin")
+    local uclone = app.fs.joinPath(tmp, "update-clone")
+    assert(os.execute("git init -q -b main '" .. origin2 .. "' && cd '" .. origin2 .. "'" ..
+                      " && mkdir -p gradle/wrapper && : > gradle/wrapper/gradle-wrapper.jar" ..
+                      " && echo v1 > file.txt && git add . && git -c user.name=t -c user.email=t@t commit -qm init"))
+    assert(os.execute("git clone -q 'file://" .. origin2 .. "' '" .. uclone .. "'"))
+    assert(os.execute("cd '" .. origin2 .. "' && echo v2 > file.txt" ..
+                      " && git -c user.name=t -c user.email=t@t commit -qam v2"))
+
+    local wrapper = app.fs.joinPath(uclone, "gradle", "wrapper", "gradle-wrapper.jar")
+    local javaBin = app.fs.joinPath(home, "bin", "java")
+    local log = app.fs.joinPath(tmp, "java-update.log")
+    write(javaBin, "#!/bin/sh\n" ..
+      "echo \"$PWD|$PATH|$GH_CONFIG_DIR|${GH_TOKEN-unset}|$*\" > " .. quote(log) .. "\n" ..
+      "if [ -f " .. quote(app.fs.joinPath(tmp, "fail-update")) .. " ]; then\n" ..
+      "  echo 'origin could not be fetched: offline' >&2\n" ..
+      "  exit 1\n" ..
+      "fi\n" ..
+      "git fetch -q origin\n" ..
+      "echo moved\n")
+    os.execute("chmod +x " .. quote(javaBin))
+
+    p = season.update(uclone, function(o, l) ok, lines = o, l end)
+    assert(p)
+    p:wait()
+    assert(ok == true and lines[1] == "moved")
+    local logged = read(log)
+    assert(logged:find(uclone .. "|/usr/bin:", 1, true) == 1, logged)
+    assert(logged:find("|" .. configDir .. "|unset|-jar " .. wrapper .. " -q :resource-pack:syncReviews -Pgh=" .. gh, 1, true), logged)
+    assert(read(app.fs.joinPath(uclone, "file.txt")):find("v2", 1, true), "fallback fast-forward updates pre-change clone")
+
+    write(app.fs.joinPath(tmp, "fail-update"), "")
+    p = season.update(uclone, function(o, l) ok, lines = o, l end)
+    assert(p)
+    p:wait()
+    assert(ok == false and lines[1] == "origin could not be fetched: offline")
+  end
+
+  -- bootstrap.lua updates an existing clone before loadPlugin, and
+  -- still loads the existing clone with updateError when the update fails
+  do
+    local bootstrapSource = app.fs.joinPath(app.fs.filePath(source), "bootstrap.lua")
+    local function runBootstrap(updateOk, updateLines)
+      local loadedCtx
+      local fakeSeason = {
+        available = true,
+        org = "nordtal",
+        gh = "/gh",
+        git = "/usr/bin/git",
+        env = function() return { JAVA_HOME = "/jdk" } end,
+        signedIn = function(done) done(true) end,
+        find = function(done) done({ name = "season-2" }) end,
+        isClone = function() return true end,
+        java = function(_, done) done("/jdk") end,
+        update = function(_, done) done(updateOk, updateLines) end,
+        loadPlugin = function(_, _, ctx) loadedCtx = ctx; return function() end end,
+      }
+      local fakeDlg = {
+        label = function(self) return self end,
+        button = function(self) return self end,
+        newrow = function(self) return self end,
+        show = function(self) return self end,
+        close = function(self) return self end,
+        modify = function(self) return self end,
+      }
+      local env = setmetatable({
+        app = {
+          isUIAvailable = true,
+          fs = app.fs,
+          clipboard = {},
+          command = {},
+          os = app.os,
+          preferences = { general = { language = "en" }, open_file = {} },
+        },
+        Dialog = function() return fakeDlg end,
+        Process = Process,
+      }, { __index = _G })
+      assert(loadfile(bootstrapSource, "t", env))()
+      local plugin = {
+        path = app.fs.filePath(bootstrapSource),
+        preferences = { cloneRoot = tmp },
+        loadTrusted = function() return function() return fakeSeason end end,
+        newCommand = function() end,
+      }
+      env.init(plugin)
+      return loadedCtx
+    end
+
+    local okCtx = runBootstrap(true, { "moved" })
+    assert(okCtx and okCtx.updated == true and okCtx.updateError == nil)
+
+    local failCtx = runBootstrap(false, { "origin could not be fetched: offline" })
+    assert(failCtx and failCtx.updated == false and failCtx.updateError[1] == "origin could not be fetched: offline")
+  end
+
   os.execute("rm -rf " .. quote(javaDir))
 end
 
