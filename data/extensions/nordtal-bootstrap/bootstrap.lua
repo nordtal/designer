@@ -144,8 +144,12 @@ local function addLines(d, lines)
 end
 
 -- A step that runs on its own
+-- A running step: Quit stays a way out when the step stalls
 local function status(text)
-  show(function(d) d:label{ text=text } end)
+  show(function(d)
+    d:label{ text=text }
+    addQuit(d)
+  end)
 end
 
 -- A failed step: what failed, the last lines of why, Try again and Quit

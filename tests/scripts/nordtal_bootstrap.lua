@@ -459,8 +459,8 @@ do
   -- still loads the existing clone with updateError when the update fails
   do
     local bootstrapSource = app.fs.joinPath(app.fs.filePath(source), "bootstrap.lua")
-    -- update(done) and java(dir, done) stand in for the season's;
-    -- the timer and the dialogs are recorded so the test can fire them
+    -- update(done) and java(dir, done) stand in for the season's.
+    -- The timer and the dialogs are recorded so the test can fire them.
     local function runBootstrap(update, java)
       local run = { stopped = 0, labels = {}, buttons = {} }
       local fakeSeason = {
@@ -525,7 +525,7 @@ do
     assert(not failRun.timer.running and failRun.stopped == 0)
 
     -- A stalled update stops at the deadline and loads the existing
-    -- clone; the update's own end that follows changes nothing
+    -- clone. The update's own end that follows changes nothing.
     local stalledDone
     local stalled = runBootstrap(function(done) stalledDone = done end)
     assert(stalled.ctx == nil and stalled.timer.running and stalled.timer.interval == 300)
@@ -555,6 +555,17 @@ do
     raised.buttons["Try Again"]()
     assert(calls == 3 and raised.ctx == nil and raised.labels[1] == "Java for Gradle could not be set up:")
     assert(raised.buttons["Try Again"])
+
+    -- A JDK download after the update shows its status with Quit, so a
+    -- stalled download never holds the app without a way out
+    local downloads = 0
+    local downloading = runBootstrap(function(done) done(true, { "moved" }) end, function(_, done)
+      downloads = downloads + 1
+      if downloads == 1 then done("/jdk") return end
+      return {}
+    end)
+    assert(downloading.ctx == nil and downloading.labels[1] == "Downloading Java for Gradle...")
+    assert(downloading.buttons["Quit"])
   end
 
   os.execute("rm -rf " .. quote(javaDir))

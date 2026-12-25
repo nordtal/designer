@@ -478,7 +478,7 @@ function season.update(clone, done)
         done(true, out)
         return
       end
-      -- Exit 1 means behind; anything else is a git that failed
+      -- Exit 1 means behind. Any other code is a git that failed.
       if ancCode ~= 1 then
         done(false, ancErr)
         return
