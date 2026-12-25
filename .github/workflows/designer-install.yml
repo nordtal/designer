@@ -74,11 +74,11 @@ jobs:
         if ($p.HasExited) { throw ('the app ended with 0x{0:X} at start' -f $p.ExitCode) }
         Stop-Process -Force $p
     # fetch-tools.sh runs in Git for Windows' bash, which must bring
-    # unzip and sha256sum itself, not find the runner's
+    # cygpath and sha256sum itself, not find the runner's
     - name: Check Git's own tools
       shell: pwsh
       run: |
-        foreach ($tool in 'unzip.exe', 'sha256sum.exe', 'mktemp.exe') {
+        foreach ($tool in 'cygpath.exe', 'sha256sum.exe', 'mktemp.exe') {
           if (-not (Test-Path "$env:ProgramFiles\Git\usr\bin\$tool")) { throw "Git for Windows has no $tool" }
         }
     - name: Update
