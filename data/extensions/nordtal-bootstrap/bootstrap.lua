@@ -9,7 +9,7 @@
 -- rules: every global it uses is kept when it loads, no string
 -- methods, no tail calls.
 
-local app, Dialog, Process = app, Dialog, Process
+local app, Dialog, Process, Timer = app, Dialog, Process, Timer
 local byte, find, format, sub = string.byte, string.find, string.format, string.sub
 local concat = table.concat
 local max = math.max
@@ -43,6 +43,9 @@ local strings = {
     chooseFolder = "Folder for the season repository",
     clone = "Clone",
     cloning = "Cloning nordtal/%s...",
+    updating = "Updating nordtal/%s...",
+    skipUpdate = "Skip Update",
+    updateTimedOut = "The update stopped after %d minutes.",
     cloneFailed = "Cloning failed:",
     notAClone = "%s exists and isn't a clone. Choose another folder.",
     commandLineTools = "Git needs the Command Line Tools. Install them in the window macOS shows, then click Clone again.",
@@ -70,6 +73,9 @@ local strings = {
     chooseFolder = "Ordner für das Saison-Repository",
     clone = "Klonen",
     cloning = "nordtal/%s wird geklont...",
+    updating = "nordtal/%s wird aktualisiert...",
+    skipUpdate = "Update überspringen",
+    updateTimedOut = "Das Update wurde nach %d Minuten abgebrochen.",
     cloneFailed = "Das Klonen ist fehlgeschlagen:",
     notAClone = "%s gibt es schon, und es ist kein Klon. Wähle einen anderen Ordner.",
     commandLineTools = "Git braucht die Command Line Tools. Installiere sie in dem Fenster, das macOS zeigt, und klicke dann erneut auf Klonen.",
@@ -138,8 +144,12 @@ local function addLines(d, lines)
 end
 
 -- A step that runs on its own
+-- A running step: Quit stays a way out when the step stalls
 local function status(text)
-  show(function(d) d:label{ text=text } end)
+  show(function(d)
+    d:label{ text=text }
+    addQuit(d)
+  end)
 end
 
 -- A failed step: what failed, the last lines of why, Try again and Quit
@@ -163,37 +173,110 @@ end
 
 local start, signIn, findSeason, offerClone
 
-local loadPlugin
+local loadPlugin, updateClone
 
--- The JDK the season's Gradle runs on, then the plugin
-local function setUp(dir, repo)
-  local steps = season.java(dir, function(home, err)
-    if home then
-      if dlg then dlg:close() end
-      loadPlugin(dir, repo)
+-- The JDK the season's Gradle runs on, then updates an existing clone
+-- and loads the plugin. A fresh clone, or one just updated, loads at
+-- once.
+local function setUp(dir, repo, fresh)
+  local retry = function() setUp(dir, repo, fresh) end
+  local started, steps = pcall(season.java, dir, function(home, err)
+    if not home then
+      failed(tr("javaFailed"), err or {}, retry)
       return
     end
-    failed(tr("javaFailed"), err or {}, function() setUp(dir, repo) end)
+    if fresh then
+      if dlg then dlg:close() end
+      loadPlugin(dir, repo, { updated=true })
+      return
+    end
+    updateClone(dir, repo)
   end)
+  if not started then
+    failed(tr("javaFailed"), { tostring(steps) }, retry)
+    return
+  end
   if steps then
     status(tr("java"))
   end
 end
 
-loadPlugin = function(dir, repo)
+-- A stalled fetch or Gradle never holds the app longer than this. A
+-- pull stopped halfway is put back by the tab's next sync.
+local updateMinutes = 5
+
+updateClone = function(dir, repo)
+  local steps, timer
+  local settled = false
+  -- The first of the update's end, the deadline and Skip Update wins
+  local function settle()
+    if settled then
+      return false
+    end
+    settled = true
+    timer:stop()
+    return true
+  end
+  local function loadExisting(updateError)
+    if steps then
+      steps.stop()
+    end
+    if dlg then dlg:close() end
+    loadPlugin(dir, repo, { updated=false, updateError=updateError })
+  end
+  show(function(d)
+    d:label{ text=tr("updating", repo.name) }
+    d:button{ text=tr("skipUpdate"), onclick=function()
+      if settle() then
+        loadExisting(nil)
+      end
+    end }
+    addQuit(d)
+  end)
+  timer = Timer{ interval=updateMinutes * 60, ontick=function()
+    if settle() then
+      loadExisting({ tr("updateTimedOut", updateMinutes) })
+    end
+  end }
+  timer:start()
+  local started, result = pcall(season.update, dir, function(ok, lines)
+    if not settle() then
+      return
+    end
+    -- Ended by itself: nothing is left to stop
+    steps = nil
+    -- The update may have raised the clone's JDK version
+    if ok then
+      setUp(dir, repo, true)
+      return
+    end
+    loadExisting(lines)
+  end)
+  if not started then
+    if settle() then
+      loadExisting({ tostring(result) })
+    end
+    return
+  end
+  steps = result
+end
+
+loadPlugin = function(dir, repo, update)
   local msg
   exitPlugin, msg = season.loadPlugin(dir, plugin, {
     repository=season.org .. "/" .. repo.name,
     clone=dir,
     gh=season.gh,
     git=season.git,
-    env=season.env() })
+    env=season.env(),
+    updated=update and update.updated,
+    updateError=update and update.updateError })
   if exitPlugin then
     -- After Try again the failure is still open
     if dlg then dlg:close() end
     return
   end
-  failed(tr("pluginFailed"), { msg }, function() loadPlugin(dir, repo) end)
+  failed(tr("pluginFailed"), { msg }, function() loadPlugin(dir, repo, update) end)
 end
 
 -- problem tells why the last try failed, and lines are what git
@@ -231,7 +314,7 @@ offerClone = function(repo, problem, lines)
       status(tr("cloning", repo.name))
       local started, why = pcall(season.clone, season.url(repo), dir, function(ok, err)
         if ok then
-          setUp(dir, repo)
+          setUp(dir, repo, true)
           return
         end
         local text = concat(err, "\n")

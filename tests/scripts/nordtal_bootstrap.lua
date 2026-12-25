@@ -377,6 +377,197 @@ do
   os.remove(app.fs.joinPath(adoptium, "25", "hotspot"))
   home, err = java(clone)
   assert(home == expected, err and table.concat(err, "\n"))
+
+  -- season.update runs :resource-pack:syncReviews through the clone's
+  -- Gradle wrapper with git's folder first on PATH and the bundled gh,
+  -- and falls back to git merge --ff-only origin/main when a pre-change
+  -- clone's syncReviews exits 0 without advancing HEAD
+  do
+    local ok, lines
+    local p = season.update(clone, function(o, l) ok, lines = o, l end)
+    assert(p == nil and ok == false and lines[1]:find("gradle-wrapper.jar", 1, true))
+
+    local origin2 = app.fs.joinPath(tmp, "update-origin")
+    local uclone = app.fs.joinPath(tmp, "update-clone")
+    assert(os.execute("git init -q -b main '" .. origin2 .. "' && cd '" .. origin2 .. "'" ..
+                      " && mkdir -p gradle/wrapper && : > gradle/wrapper/gradle-wrapper.jar" ..
+                      " && echo v1 > file.txt && git add . && git -c user.name=t -c user.email=t@t commit -qm init"))
+    assert(os.execute("git clone -q 'file://" .. origin2 .. "' '" .. uclone .. "'"))
+    assert(os.execute("cd '" .. origin2 .. "' && echo v2 > file.txt" ..
+                      " && git -c user.name=t -c user.email=t@t commit -qam v2"))
+
+    local wrapper = app.fs.joinPath(uclone, "gradle", "wrapper", "gradle-wrapper.jar")
+    local javaBin = app.fs.joinPath(home, "bin", "java")
+    local log = app.fs.joinPath(tmp, "java-update.log")
+    write(javaBin, "#!/bin/sh\n" ..
+      "echo \"$PWD|$PATH|$GH_CONFIG_DIR|${GH_TOKEN-unset}|$*\" > " .. quote(log) .. "\n" ..
+      "if [ -f " .. quote(app.fs.joinPath(tmp, "fail-update")) .. " ]; then\n" ..
+      "  echo 'origin could not be fetched: offline' >&2\n" ..
+      "  exit 1\n" ..
+      "fi\n" ..
+      "git fetch -q origin\n" ..
+      "echo moved\n")
+    os.execute("chmod +x " .. quote(javaBin))
+
+    p = season.update(uclone, function(o, l) ok, lines = o, l end)
+    assert(p)
+    p:wait()
+    assert(ok == true and lines[1] == "moved")
+    local logged = read(log)
+    assert(logged:find(uclone .. "|/usr/bin:", 1, true) == 1, logged)
+    assert(logged:find("|" .. configDir .. "|unset|-jar " .. wrapper .. " -q :resource-pack:syncReviews -Pgh=" .. gh, 1, true), logged)
+    assert(read(app.fs.joinPath(uclone, "file.txt")):find("v2", 1, true), "fallback fast-forward updates pre-change clone")
+
+    write(app.fs.joinPath(tmp, "fail-update"), "")
+    p = season.update(uclone, function(o, l) ok, lines = o, l end)
+    assert(p)
+    p:wait()
+    assert(ok == false and lines[1] == "origin could not be fetched: offline")
+    os.remove(app.fs.joinPath(tmp, "fail-update"))
+
+    -- stop() ends a stalled update, and done reports a failure
+    local javaScript = read(javaBin)
+    write(javaBin, "#!/bin/sh\nexec sleep 60\n")
+    ok, lines = nil, nil
+    p = season.update(uclone, function(o, l) ok, lines = o, l end)
+    assert(p and ok == nil)
+    p.stop()
+    p:wait()
+    assert(ok == false)
+
+    -- A stop after the process ended starts no further step, though
+    -- its exit is already queued
+    write(javaBin, "#!/bin/sh\nexit 0\n")
+    ok, lines = nil, nil
+    p = season.update(uclone, function(o, l) ok, lines = o, l end)
+    assert(p and ok == nil)
+    os.execute("sleep 1")
+    p.stop()
+    p:wait()
+    assert(ok == false, "a stopped update ran its next step")
+
+    -- A program that does not start calls done instead of raising
+    os.remove(javaBin)
+    ok, lines = nil, nil
+    p = season.update(uclone, function(o, l) ok, lines = o, l end)
+    assert(p == nil and ok == false and #lines == 1, lines and table.concat(lines, "\n"))
+    write(javaBin, javaScript)
+    os.execute("chmod +x " .. quote(javaBin))
+  end
+
+  -- bootstrap.lua updates an existing clone before loadPlugin, and
+  -- still loads the existing clone with updateError when the update fails
+  do
+    local bootstrapSource = app.fs.joinPath(app.fs.filePath(source), "bootstrap.lua")
+    -- update(done) and java(dir, done) stand in for the season's.
+    -- The timer and the dialogs are recorded so the test can fire them.
+    local function runBootstrap(update, java)
+      local run = { stopped = 0, labels = {}, buttons = {} }
+      local fakeSeason = {
+        available = true,
+        org = "nordtal",
+        gh = "/gh",
+        git = "/usr/bin/git",
+        env = function() return { JAVA_HOME = "/jdk" } end,
+        signedIn = function(done) done(true) end,
+        find = function(done) done({ name = "season-2" }) end,
+        isClone = function() return true end,
+        java = function(dir, done) return (java or function(_, d) d("/jdk") end)(dir, done) end,
+        update = function(_, done)
+          update(done)
+          return { stop = function() run.stopped = run.stopped + 1 end }
+        end,
+        loadPlugin = function(_, _, ctx) run.ctx = ctx; return function() end end,
+      }
+      local fakeDlg = {
+        label = function(self, t) table.insert(run.labels, t.text); return self end,
+        button = function(self, t) run.buttons[t.text] = t.onclick; return self end,
+        newrow = function(self) return self end,
+        show = function(self) return self end,
+        close = function(self) return self end,
+        modify = function(self) return self end,
+      }
+      local env = setmetatable({
+        app = {
+          isUIAvailable = true,
+          fs = app.fs,
+          clipboard = {},
+          command = {},
+          os = app.os,
+          preferences = { general = { language = "en" }, open_file = {} },
+        },
+        Dialog = function() run.labels, run.buttons = {}, {}; return fakeDlg end,
+        Process = Process,
+        Timer = function(t)
+          run.timer = { interval = t.interval, tick = t.ontick, running = false }
+          function run.timer.start(self) self.running = true end
+          function run.timer.stop(self) self.running = false end
+          return run.timer
+        end,
+      }, { __index = _G })
+      assert(loadfile(bootstrapSource, "t", env))()
+      local plugin = {
+        path = app.fs.filePath(bootstrapSource),
+        preferences = { cloneRoot = tmp },
+        loadTrusted = function() return function() return fakeSeason end end,
+        newCommand = function() end,
+      }
+      env.init(plugin)
+      return run
+    end
+
+    local okRun = runBootstrap(function(done) done(true, { "moved" }) end)
+    assert(okRun.ctx and okRun.ctx.updated == true and okRun.ctx.updateError == nil)
+    assert(not okRun.timer.running and okRun.stopped == 0)
+
+    local failRun = runBootstrap(function(done) done(false, { "origin could not be fetched: offline" }) end)
+    assert(failRun.ctx and failRun.ctx.updated == false and failRun.ctx.updateError[1] == "origin could not be fetched: offline")
+    assert(not failRun.timer.running and failRun.stopped == 0)
+
+    -- A stalled update stops at the deadline and loads the existing
+    -- clone. The update's own end that follows changes nothing.
+    local stalledDone
+    local stalled = runBootstrap(function(done) stalledDone = done end)
+    assert(stalled.ctx == nil and stalled.timer.running and stalled.timer.interval == 300)
+    assert(stalled.buttons["Skip Update"] and stalled.buttons["Quit"])
+    stalled.timer.tick()
+    assert(stalled.stopped == 1 and not stalled.timer.running)
+    assert(stalled.ctx.updated == false and stalled.ctx.updateError[1] == "The update stopped after 5 minutes.")
+    local first = stalled.ctx
+    stalledDone(false, { "stopped" })
+    assert(stalled.ctx == first)
+
+    -- Skip Update stops the update and loads the existing clone
+    local skipped = runBootstrap(function() end)
+    skipped.buttons["Skip Update"]()
+    assert(skipped.stopped == 1 and not skipped.timer.running)
+    assert(skipped.ctx.updated == false and skipped.ctx.updateError == nil)
+
+    -- A JDK step that raises after the update shows Java's failure
+    -- with Try again instead of holding the status
+    local calls = 0
+    local raised = runBootstrap(function(done) done(true, { "moved" }) end, function(_, done)
+      calls = calls + 1
+      if calls == 1 then done("/jdk") return end
+      error("curl does not start")
+    end)
+    assert(raised.ctx == nil and raised.labels[1] == "Java for Gradle could not be set up:")
+    raised.buttons["Try Again"]()
+    assert(calls == 3 and raised.ctx == nil and raised.labels[1] == "Java for Gradle could not be set up:")
+    assert(raised.buttons["Try Again"])
+
+    -- A JDK download after the update shows its status with Quit, so a
+    -- stalled download never holds the app without a way out
+    local downloads = 0
+    local downloading = runBootstrap(function(done) done(true, { "moved" }) end, function(_, done)
+      downloads = downloads + 1
+      if downloads == 1 then done("/jdk") return end
+      return {}
+    end)
+    assert(downloading.ctx == nil and downloading.labels[1] == "Downloading Java for Gradle...")
+    assert(downloading.buttons["Quit"])
+  end
+
   os.execute("rm -rf " .. quote(javaDir))
 end
 

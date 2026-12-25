@@ -75,14 +75,14 @@ function season.env()
   return copy
 end
 
--- Runs a program with the tools' environment and calls back with the
--- exit code and the lines of stdout and stderr
-local function run(cmd, done, onstderr, cwd)
+-- Runs a program with the tools' environment (or procEnv) and calls
+-- back with the exit code and the lines of stdout and stderr
+local function run(cmd, done, onstderr, cwd, procEnv)
   local out, err = {}, {}
   local p = Process{
     cmd=cmd,
     cwd=cwd,
-    env=env,
+    env=procEnv or env,
     onstdout=function(line) insert(out, line) end,
     onstderr=function(line)
       insert(err, line)
@@ -216,11 +216,31 @@ function season.clone(url, target, done)
 end
 
 -- Steps that run one process after the other. steps:wait() waits
--- for the last one, which a test needs.
+-- for the last one, which a test needs. A program that does not start
+-- calls done at once with no exit code and the reason as its stderr,
+-- since a raise from a later step's callback would reach no caller.
+-- steps:stop() stops the running process, whose done then follows,
+-- and refuses every later step, which an exit already queued would
+-- otherwise start.
 local function steps()
   local s = {}
-  function s.run(cmd, done, cwd)
-    s.current = run(cmd, done, nil, cwd)
+  function s.run(cmd, done, cwd, procEnv)
+    if s.stopped then
+      done(nil, {}, { "stopped" })
+      return
+    end
+    local started, p = pcall(run, cmd, done, nil, cwd, procEnv)
+    if started then
+      s.current = p
+      return
+    end
+    done(nil, {}, { tostring(p) })
+  end
+  function s.stop()
+    s.stopped = true
+    if s.current then
+      s.current:stop()
+    end
   end
   function s.wait()
     local p
@@ -407,11 +427,71 @@ function season.java(clone, done)
       finish()
     end)
   end)
-  return s
+  if s.current then
+    return s
+  end
+  return nil
 end
 
 function season.isClone(target)
   return (isDirectory(joinPath(target, ".git")))
+end
+
+-- Updates an existing clone to origin/main through the season's own
+-- syncReviews task, keeping one pull mechanism for drafts and
+-- conflicts. Cannot reuse designer/pack.lua because it runs before the
+-- clone's plugin is current. If a pre-change clone's syncReviews exits
+-- 0 without fast-forwarding HEAD, falls back to git merge --ff-only
+-- origin/main so old clones catch up. Requires env.JAVA_HOME from
+-- season.java(). Returns the steps, or nil if done was called already.
+-- done(ok, lines)
+function season.update(clone, done)
+  local home = env.JAVA_HOME
+  if not home then
+    done(false, { "JAVA_HOME is not set" })
+    return nil
+  end
+  local wrapper = joinPath(clone, "gradle", "wrapper", "gradle-wrapper.jar")
+  if not isFile(wrapper) then
+    done(false, { "there is no " .. wrapper })
+    return nil
+  end
+  local procEnv = season.env()
+  local tools = match(git, "^(.*)[/\\][^/\\]*$")
+  if tools then
+    procEnv.PATH = tools .. (windows and ";" or ":") .. (getenv("PATH") or "")
+  end
+  local cmd = {
+    joinPath(home, "bin", windows and "java.exe" or "java"),
+    "-jar", wrapper,
+    "-q", ":resource-pack:syncReviews",
+    "-Pgh=" .. gh,
+  }
+  local s = steps()
+  s.run(cmd, function(code, out, err)
+    if code ~= 0 then
+      done(false, err)
+      return
+    end
+    s.run({ git, "merge-base", "--is-ancestor", "origin/main", "HEAD" }, function(ancCode, _, ancErr)
+      if ancCode == 0 then
+        done(true, out)
+        return
+      end
+      -- Exit 1 means behind. Any other code is a git that failed.
+      if ancCode ~= 1 then
+        done(false, ancErr)
+        return
+      end
+      s.run({ git, "merge", "-q", "--ff-only", "origin/main" }, function(ffCode, _, ffErr)
+        done(ffCode == 0, ffCode == 0 and out or ffErr)
+      end, clone)
+    end, clone)
+  end, clone, procEnv)
+  if s.current then
+    return s
+  end
+  return nil
 end
 
 -- Loads designer/init.lua from the clone like a script of an
