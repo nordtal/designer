@@ -219,10 +219,16 @@ end
 -- for the last one, which a test needs. A program that does not start
 -- calls done at once with no exit code and the reason as its stderr,
 -- since a raise from a later step's callback would reach no caller.
--- steps:stop() stops the running process, whose done then follows.
+-- steps:stop() stops the running process, whose done then follows,
+-- and refuses every later step, which an exit already queued would
+-- otherwise start.
 local function steps()
   local s = {}
   function s.run(cmd, done, cwd, procEnv)
+    if s.stopped then
+      done(nil, {}, { "stopped" })
+      return
+    end
     local started, p = pcall(run, cmd, done, nil, cwd, procEnv)
     if started then
       s.current = p
@@ -231,6 +237,7 @@ local function steps()
     done(nil, {}, { tostring(p) })
   end
   function s.stop()
+    s.stopped = true
     if s.current then
       s.current:stop()
     end

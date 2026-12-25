@@ -435,6 +435,17 @@ do
     p:wait()
     assert(ok == false)
 
+    -- A stop after the process ended starts no further step, though
+    -- its exit is already queued
+    write(javaBin, "#!/bin/sh\nexit 0\n")
+    ok, lines = nil, nil
+    p = season.update(uclone, function(o, l) ok, lines = o, l end)
+    assert(p and ok == nil)
+    os.execute("sleep 1")
+    p.stop()
+    p:wait()
+    assert(ok == false, "a stopped update ran its next step")
+
     -- A program that does not start calls done instead of raising
     os.remove(javaBin)
     ok, lines = nil, nil
@@ -541,6 +552,8 @@ do
       error("curl does not start")
     end)
     assert(raised.ctx == nil and raised.labels[1] == "Java for Gradle could not be set up:")
+    raised.buttons["Try Again"]()
+    assert(calls == 3 and raised.ctx == nil and raised.labels[1] == "Java for Gradle could not be set up:")
     assert(raised.buttons["Try Again"])
   end
 

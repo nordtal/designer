@@ -172,11 +172,13 @@ local start, signIn, findSeason, offerClone
 local loadPlugin, updateClone
 
 -- The JDK the season's Gradle runs on, then updates an existing clone
--- and loads the plugin
+-- and loads the plugin. A fresh clone, or one just updated, loads at
+-- once.
 local function setUp(dir, repo, fresh)
-  local steps = season.java(dir, function(home, err)
+  local retry = function() setUp(dir, repo, fresh) end
+  local started, steps = pcall(season.java, dir, function(home, err)
     if not home then
-      failed(tr("javaFailed"), err or {}, function() setUp(dir, repo, fresh) end)
+      failed(tr("javaFailed"), err or {}, retry)
       return
     end
     if fresh then
@@ -185,23 +187,6 @@ local function setUp(dir, repo, fresh)
       return
     end
     updateClone(dir, repo)
-  end)
-  if steps then
-    status(tr("java"))
-  end
-end
-
--- The JDK again after an update, which may have raised the clone's
--- version; hasJava makes the common case immediate
-local function javaAfterUpdate(dir, repo)
-  local retry = function() setUp(dir, repo, true) end
-  local started, steps = pcall(season.java, dir, function(home, err)
-    if home then
-      if dlg then dlg:close() end
-      loadPlugin(dir, repo, { updated=true })
-      return
-    end
-    failed(tr("javaFailed"), err or {}, retry)
   end)
   if not started then
     failed(tr("javaFailed"), { tostring(steps) }, retry)
@@ -256,8 +241,9 @@ updateClone = function(dir, repo)
     end
     -- Ended by itself: nothing is left to stop
     steps = nil
+    -- The update may have raised the clone's JDK version
     if ok then
-      javaAfterUpdate(dir, repo)
+      setUp(dir, repo, true)
       return
     end
     loadExisting(lines)
