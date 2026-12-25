@@ -9,7 +9,7 @@
 -- rules: every global it uses is kept when it loads, no string
 -- methods, no tail calls.
 
-local app, Dialog, Process = app, Dialog, Process
+local app, Dialog, Process, Timer = app, Dialog, Process, Timer
 local byte, find, format, sub = string.byte, string.find, string.format, string.sub
 local concat = table.concat
 local max = math.max
@@ -44,6 +44,8 @@ local strings = {
     clone = "Clone",
     cloning = "Cloning nordtal/%s...",
     updating = "Updating nordtal/%s...",
+    skipUpdate = "Skip Update",
+    updateTimedOut = "The update stopped after %d minutes.",
     cloneFailed = "Cloning failed:",
     notAClone = "%s exists and isn't a clone. Choose another folder.",
     commandLineTools = "Git needs the Command Line Tools. Install them in the window macOS shows, then click Clone again.",
@@ -72,6 +74,8 @@ local strings = {
     clone = "Klonen",
     cloning = "nordtal/%s wird geklont...",
     updating = "nordtal/%s wird aktualisiert...",
+    skipUpdate = "Update überspringen",
+    updateTimedOut = "Das Update wurde nach %d Minuten abgebrochen.",
     cloneFailed = "Das Klonen ist fehlgeschlagen:",
     notAClone = "%s gibt es schon, und es ist kein Klon. Wähle einen anderen Ordner.",
     commandLineTools = "Git braucht die Command Line Tools. Installiere sie in dem Fenster, das macOS zeigt, und klicke dann erneut auf Klonen.",
@@ -187,31 +191,84 @@ local function setUp(dir, repo, fresh)
   end
 end
 
-updateClone = function(dir, repo)
-  status(tr("updating", repo.name))
-  local started, why = pcall(season.update, dir, function(ok, lines)
-    if ok then
-      -- The update may have raised the clone's JDK version; hasJava makes the common case immediate
-      local steps = season.java(dir, function(home, err)
-        if home then
-          if dlg then dlg:close() end
-          loadPlugin(dir, repo, { updated=true })
-          return
-        end
-        failed(tr("javaFailed"), err or {}, function() setUp(dir, repo, true) end)
-      end)
-      if steps then
-        status(tr("java"))
-      end
+-- The JDK again after an update, which may have raised the clone's
+-- version; hasJava makes the common case immediate
+local function javaAfterUpdate(dir, repo)
+  local retry = function() setUp(dir, repo, true) end
+  local started, steps = pcall(season.java, dir, function(home, err)
+    if home then
+      if dlg then dlg:close() end
+      loadPlugin(dir, repo, { updated=true })
       return
     end
-    if dlg then dlg:close() end
-    loadPlugin(dir, repo, { updated=false, updateError=lines })
+    failed(tr("javaFailed"), err or {}, retry)
   end)
   if not started then
-    if dlg then dlg:close() end
-    loadPlugin(dir, repo, { updated=false, updateError={ tostring(why) } })
+    failed(tr("javaFailed"), { tostring(steps) }, retry)
+    return
   end
+  if steps then
+    status(tr("java"))
+  end
+end
+
+-- A stalled fetch or Gradle never holds the app longer than this. A
+-- pull stopped halfway is put back by the tab's next sync.
+local updateMinutes = 5
+
+updateClone = function(dir, repo)
+  local steps, timer
+  local settled = false
+  -- The first of the update's end, the deadline and Skip Update wins
+  local function settle()
+    if settled then
+      return false
+    end
+    settled = true
+    timer:stop()
+    return true
+  end
+  local function loadExisting(updateError)
+    if steps then
+      steps.stop()
+    end
+    if dlg then dlg:close() end
+    loadPlugin(dir, repo, { updated=false, updateError=updateError })
+  end
+  show(function(d)
+    d:label{ text=tr("updating", repo.name) }
+    d:button{ text=tr("skipUpdate"), onclick=function()
+      if settle() then
+        loadExisting(nil)
+      end
+    end }
+    addQuit(d)
+  end)
+  timer = Timer{ interval=updateMinutes * 60, ontick=function()
+    if settle() then
+      loadExisting({ tr("updateTimedOut", updateMinutes) })
+    end
+  end }
+  timer:start()
+  local started, result = pcall(season.update, dir, function(ok, lines)
+    if not settle() then
+      return
+    end
+    -- Ended by itself: nothing is left to stop
+    steps = nil
+    if ok then
+      javaAfterUpdate(dir, repo)
+      return
+    end
+    loadExisting(lines)
+  end)
+  if not started then
+    if settle() then
+      loadExisting({ tostring(result) })
+    end
+    return
+  end
+  steps = result
 end
 
 loadPlugin = function(dir, repo, update)

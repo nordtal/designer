@@ -216,11 +216,24 @@ function season.clone(url, target, done)
 end
 
 -- Steps that run one process after the other. steps:wait() waits
--- for the last one, which a test needs.
+-- for the last one, which a test needs. A program that does not start
+-- calls done at once with no exit code and the reason as its stderr,
+-- since a raise from a later step's callback would reach no caller.
+-- steps:stop() stops the running process, whose done then follows.
 local function steps()
   local s = {}
   function s.run(cmd, done, cwd, procEnv)
-    s.current = run(cmd, done, nil, cwd, procEnv)
+    local started, p = pcall(run, cmd, done, nil, cwd, procEnv)
+    if started then
+      s.current = p
+      return
+    end
+    done(nil, {}, { tostring(p) })
+  end
+  function s.stop()
+    if s.current then
+      s.current:stop()
+    end
   end
   function s.wait()
     local p
@@ -407,7 +420,10 @@ function season.java(clone, done)
       finish()
     end)
   end)
-  return s
+  if s.current then
+    return s
+  end
+  return nil
 end
 
 function season.isClone(target)
@@ -450,9 +466,14 @@ function season.update(clone, done)
       done(false, err)
       return
     end
-    s.run({ git, "merge-base", "--is-ancestor", "origin/main", "HEAD" }, function(ancCode)
+    s.run({ git, "merge-base", "--is-ancestor", "origin/main", "HEAD" }, function(ancCode, _, ancErr)
       if ancCode == 0 then
         done(true, out)
+        return
+      end
+      -- Exit 1 means behind; anything else is a git that failed
+      if ancCode ~= 1 then
+        done(false, ancErr)
         return
       end
       s.run({ git, "merge", "-q", "--ff-only", "origin/main" }, function(ffCode, _, ffErr)
@@ -460,7 +481,10 @@ function season.update(clone, done)
       end, clone)
     end, clone)
   end, clone, procEnv)
-  return s
+  if s.current then
+    return s
+  end
+  return nil
 end
 
 -- Loads designer/init.lua from the clone like a script of an

@@ -423,14 +423,35 @@ do
     assert(p)
     p:wait()
     assert(ok == false and lines[1] == "origin could not be fetched: offline")
+    os.remove(app.fs.joinPath(tmp, "fail-update"))
+
+    -- stop() ends a stalled update, and done reports a failure
+    local javaScript = read(javaBin)
+    write(javaBin, "#!/bin/sh\nexec sleep 60\n")
+    ok, lines = nil, nil
+    p = season.update(uclone, function(o, l) ok, lines = o, l end)
+    assert(p and ok == nil)
+    p.stop()
+    p:wait()
+    assert(ok == false)
+
+    -- A program that does not start calls done instead of raising
+    os.remove(javaBin)
+    ok, lines = nil, nil
+    p = season.update(uclone, function(o, l) ok, lines = o, l end)
+    assert(p == nil and ok == false and #lines == 1, lines and table.concat(lines, "\n"))
+    write(javaBin, javaScript)
+    os.execute("chmod +x " .. quote(javaBin))
   end
 
   -- bootstrap.lua updates an existing clone before loadPlugin, and
   -- still loads the existing clone with updateError when the update fails
   do
     local bootstrapSource = app.fs.joinPath(app.fs.filePath(source), "bootstrap.lua")
-    local function runBootstrap(updateOk, updateLines)
-      local loadedCtx
+    -- update(done) and java(dir, done) stand in for the season's;
+    -- the timer and the dialogs are recorded so the test can fire them
+    local function runBootstrap(update, java)
+      local run = { stopped = 0, labels = {}, buttons = {} }
       local fakeSeason = {
         available = true,
         org = "nordtal",
@@ -440,13 +461,16 @@ do
         signedIn = function(done) done(true) end,
         find = function(done) done({ name = "season-2" }) end,
         isClone = function() return true end,
-        java = function(_, done) done("/jdk") end,
-        update = function(_, done) done(updateOk, updateLines) end,
-        loadPlugin = function(_, _, ctx) loadedCtx = ctx; return function() end end,
+        java = function(dir, done) return (java or function(_, d) d("/jdk") end)(dir, done) end,
+        update = function(_, done)
+          update(done)
+          return { stop = function() run.stopped = run.stopped + 1 end }
+        end,
+        loadPlugin = function(_, _, ctx) run.ctx = ctx; return function() end end,
       }
       local fakeDlg = {
-        label = function(self) return self end,
-        button = function(self) return self end,
+        label = function(self, t) table.insert(run.labels, t.text); return self end,
+        button = function(self, t) run.buttons[t.text] = t.onclick; return self end,
         newrow = function(self) return self end,
         show = function(self) return self end,
         close = function(self) return self end,
@@ -461,8 +485,14 @@ do
           os = app.os,
           preferences = { general = { language = "en" }, open_file = {} },
         },
-        Dialog = function() return fakeDlg end,
+        Dialog = function() run.labels, run.buttons = {}, {}; return fakeDlg end,
         Process = Process,
+        Timer = function(t)
+          run.timer = { interval = t.interval, tick = t.ontick, running = false }
+          function run.timer.start(self) self.running = true end
+          function run.timer.stop(self) self.running = false end
+          return run.timer
+        end,
       }, { __index = _G })
       assert(loadfile(bootstrapSource, "t", env))()
       local plugin = {
@@ -472,14 +502,46 @@ do
         newCommand = function() end,
       }
       env.init(plugin)
-      return loadedCtx
+      return run
     end
 
-    local okCtx = runBootstrap(true, { "moved" })
-    assert(okCtx and okCtx.updated == true and okCtx.updateError == nil)
+    local okRun = runBootstrap(function(done) done(true, { "moved" }) end)
+    assert(okRun.ctx and okRun.ctx.updated == true and okRun.ctx.updateError == nil)
+    assert(not okRun.timer.running and okRun.stopped == 0)
 
-    local failCtx = runBootstrap(false, { "origin could not be fetched: offline" })
-    assert(failCtx and failCtx.updated == false and failCtx.updateError[1] == "origin could not be fetched: offline")
+    local failRun = runBootstrap(function(done) done(false, { "origin could not be fetched: offline" }) end)
+    assert(failRun.ctx and failRun.ctx.updated == false and failRun.ctx.updateError[1] == "origin could not be fetched: offline")
+    assert(not failRun.timer.running and failRun.stopped == 0)
+
+    -- A stalled update stops at the deadline and loads the existing
+    -- clone; the update's own end that follows changes nothing
+    local stalledDone
+    local stalled = runBootstrap(function(done) stalledDone = done end)
+    assert(stalled.ctx == nil and stalled.timer.running and stalled.timer.interval == 300)
+    assert(stalled.buttons["Skip Update"] and stalled.buttons["Quit"])
+    stalled.timer.tick()
+    assert(stalled.stopped == 1 and not stalled.timer.running)
+    assert(stalled.ctx.updated == false and stalled.ctx.updateError[1] == "The update stopped after 5 minutes.")
+    local first = stalled.ctx
+    stalledDone(false, { "stopped" })
+    assert(stalled.ctx == first)
+
+    -- Skip Update stops the update and loads the existing clone
+    local skipped = runBootstrap(function() end)
+    skipped.buttons["Skip Update"]()
+    assert(skipped.stopped == 1 and not skipped.timer.running)
+    assert(skipped.ctx.updated == false and skipped.ctx.updateError == nil)
+
+    -- A JDK step that raises after the update shows Java's failure
+    -- with Try again instead of holding the status
+    local calls = 0
+    local raised = runBootstrap(function(done) done(true, { "moved" }) end, function(_, done)
+      calls = calls + 1
+      if calls == 1 then done("/jdk") return end
+      error("curl does not start")
+    end)
+    assert(raised.ctx == nil and raised.labels[1] == "Java for Gradle could not be set up:")
+    assert(raised.buttons["Try Again"])
   end
 
   os.execute("rm -rf " .. quote(javaDir))
