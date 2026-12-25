@@ -30,7 +30,15 @@ fetch() {
   fi
   rm -rf "$3" "$work/x"
   mkdir -p "$3" "$work/x"
-  unzip -q "$work/a.zip" -d "$work/x"
+  # Git for Windows has no unzip. Windows ships bsdtar in System32.
+  if command -v unzip > /dev/null; then
+    unzip -q "$work/a.zip" -d "$work/x"
+  elif command -v cygpath > /dev/null; then
+    "$(cygpath -u -S)/tar.exe" -xf "$(cygpath -w "$work/a.zip")" -C "$(cygpath -w "$work/x")"
+  else
+    echo "unzip is not installed" >&2
+    return 1
+  fi
   # gh's macOS archive has a top folder, the others don't
   local top=("$work"/x/*)
   if [[ ${#top[@]} -eq 1 && -d ${top[0]} && ! -d $work/x/bin && ! -d $work/x/cmd ]]; then
