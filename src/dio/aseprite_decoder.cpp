@@ -471,6 +471,10 @@ Palette* AsepriteDecoder::readColorChunk(Palette* prevPal, frame_t frame)
     if (!size)
       size = 256;
 
+    // Resize the palette if this chunk introduces new colors
+    if (pal->size() < skip + size)
+      pal->resize(skip + size);
+
     for (c = skip; c < skip + size; c++) {
       r = read8();
       g = read8();
@@ -500,6 +504,10 @@ Palette* AsepriteDecoder::readColor2Chunk(Palette* prevPal, frame_t frame)
     if (!size)
       size = 256;
 
+    // Resize the palette if this chunk introduces new colors
+    if (pal->size() < skip + size)
+      pal->resize(skip + size);
+
     for (c = skip; c < skip + size; c++) {
       r = read8();
       g = read8();
@@ -521,8 +529,17 @@ Palette* AsepriteDecoder::readPaletteChunk(Palette* prevPal, frame_t frame)
   int to = read32();
   readPadding(8);
 
-  if (newSize > 0)
+  if (newSize > 0) {
+    // No more than 2^24 colors (full 24bpp RGB spectrum)
+    if (newSize > 0x1000000)
+      throw base::Exception("Palette chunk is too big, %d colors", newSize);
+
     pal->resize(newSize);
+  }
+
+  // Limit from/to fields to the palette range
+  from = std::max(0, from);
+  to = std::min(to, newSize > 0 ? newSize - 1 : pal->size() - 1);
 
   for (int c = from; c <= to; ++c) {
     int flags = read16();
@@ -705,20 +722,21 @@ void read_compressed_image_templ(FileInterface* f,
   int y = 0;
 
   while (true) {
-    size_t input_bytes;
+    const size_t pos = f->tell();
 
-    if (f->tell() + compressed.size() > chunk_end) {
-      input_bytes = chunk_end - f->tell(); // Remaining bytes
-      ASSERT(input_bytes < compressed.size());
-
-      if (input_bytes == 0)
-        break; // Done, we consumed all chunk
-    }
-    else {
-      input_bytes = compressed.size();
+    // This can happen if the chunk size is not big enough to store
+    // (at least) the beginning of the compressed data.
+    if (pos > chunk_end) {
+      delegate->error("Error: Invalid chunk size for storing compressed image data");
+      break;
     }
 
-    size_t bytes_read = f->readBytes(&compressed[0], input_bytes);
+    const size_t remaining_bytes = chunk_end - pos;
+    const size_t input_bytes = std::min(compressed.size(), remaining_bytes);
+    if (input_bytes == 0)
+      break; // Done, we consumed all compressed data from the chunk
+
+    const size_t bytes_read = f->readBytes(&compressed[0], input_bytes);
 
     // Error reading "input_bytes" bytes, broken file? chunk without
     // enough compressed data?
@@ -1280,9 +1298,20 @@ Tileset* AsepriteDecoder::readTilesetChunk(Sprite* sprite,
 
   if (flags & ASE_TILESET_FLAG_EMBEDDED) {
     if (ntiles > 0) {
-      const size_t dataSize = read32(); // Size of compressed data
+      size_t dataSize = read32(); // Size of compressed data
       const size_t dataBeg = tell();
-      const size_t dataEnd = std::min(dataBeg + dataSize, chunk_end);
+      size_t dataEnd;
+
+      if (dataBeg + dataSize > chunk_end) {
+        delegate()->error("Error: Invalid chunk size for storing compressed tileset data");
+
+        // Limit data size to the chunk end
+        dataEnd = chunk_end;
+        dataSize = chunk_end - dataBeg;
+      }
+      else {
+        dataEnd = dataBeg + dataSize;
+      }
 
       base::buffer compressed;
       if (delegate()->cacheCompressedTilesets() && dataSize > 0) {

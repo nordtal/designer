@@ -16,7 +16,9 @@
   #include <csignal>
   #include <filesystem>
   #include <fstream>
+  #include <iterator>
   #include <thread>
+  #include <utility>
 
   #include <fcntl.h>
   #include <sys/stat.h>
@@ -60,9 +62,8 @@ TEST(ExtensionPaths, AnArchiveEntryStaysInside)
 
 #if !defined(_WIN32)
 
-// A zip with a file "a.lua" and, when withLink is true, a link "link"
-// that points at the root folder
-static std::string make_zip(bool withLink)
+static std::string make_zip_entries(const std::vector<std::pair<std::string, std::string>>& files,
+                                    bool withLink = false)
 {
   std::vector<char> buf(64 * 1024);
   size_t used = 0;
@@ -72,12 +73,15 @@ static std::string make_zip(bool withLink)
   archive_write_set_format_option(a, "zip", "experimental", "1");
   archive_write_open_memory(a, buf.data(), buf.size(), &used);
   archive_entry* e = archive_entry_new();
-  archive_entry_set_pathname(e, "a.lua");
-  archive_entry_set_filetype(e, AE_IFREG);
-  archive_entry_set_perm(e, 0644);
-  archive_entry_set_size(e, 2);
-  archive_write_header(a, e);
-  archive_write_data(a, "--", 2);
+  for (const auto& [name, content] : files) {
+    archive_entry_clear(e);
+    archive_entry_set_pathname(e, name.c_str());
+    archive_entry_set_filetype(e, AE_IFREG);
+    archive_entry_set_perm(e, 0644);
+    archive_entry_set_size(e, content.size());
+    archive_write_header(a, e);
+    archive_write_data(a, content.data(), content.size());
+  }
   if (withLink) {
     archive_entry_clear(e);
     archive_entry_set_pathname(e, "link");
@@ -90,6 +94,13 @@ static std::string make_zip(bool withLink)
   archive_write_close(a);
   archive_write_free(a);
   return std::string(buf.data(), used);
+}
+
+// A zip with a file "a.lua" and, when withLink is true, a link "link"
+// that points at the root folder
+static std::string make_zip(bool withLink)
+{
+  return make_zip_entries({ { "a.lua", "--" } }, withLink);
 }
 
 // The archive is read once: a file that changes after the first read
@@ -161,6 +172,162 @@ TEST(ExtensionPaths, AnArchiveWithALinkLeavesNothing)
   info.dstPath = (dir / "dst").string();
   EXPECT_THROW(extract_extension_archive((dir / "ext.zip").string(), info), std::exception);
   EXPECT_TRUE(fs::is_empty(dir / "dst"));
+  fs::remove_all(dir);
+}
+
+// Rollback after rejecting extraction through a pre-existing symlink
+// must remove newly unpacked files without deleting anything through
+// the symlink, including when dstPath has a trailing separator
+TEST(ExtensionPaths, FailedExtractionDoesNotDeleteThroughPreExistingSymlink)
+{
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::canonical(fs::temp_directory_path()) /
+                       ("extension-symlink-rollback-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  fs::create_directories(dir / "outside");
+  fs::create_directories(dir / "dst");
+  {
+    std::ofstream(dir / "outside" / "victim.txt", std::ios::binary) << "keep";
+  }
+  fs::create_directory_symlink(dir / "outside", dir / "dst" / "assets");
+  {
+    const std::string zip = make_zip_entries({
+      { "a.lua", "--" },
+      { "assets/victim.txt", "overwrite" },
+    });
+    std::ofstream(dir / "ext.zip", std::ios::binary).write(zip.data(), zip.size());
+  }
+
+  ExtensionInfo info;
+  info.dstPath = (dir / "dst").string() + "/";
+  EXPECT_THROW(extract_extension_archive((dir / "ext.zip").string(), info), std::exception);
+  EXPECT_FALSE(fs::exists(dir / "dst" / "a.lua"));
+  ASSERT_TRUE(fs::is_regular_file(dir / "outside" / "victim.txt"));
+  {
+    std::ifstream in(dir / "outside" / "victim.txt", std::ios::binary);
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    EXPECT_EQ("keep", content);
+  }
+
+  // dstPath itself being a symlink with a trailing separator must also fail safely
+  fs::create_directory_symlink(dir / "outside", dir / "dst-link");
+  {
+    const std::string zip = make_zip_entries({ { "victim.txt", "overwrite" } });
+    std::ofstream(dir / "ext-root.zip", std::ios::binary).write(zip.data(), zip.size());
+  }
+  ExtensionInfo rootLinkInfo;
+  rootLinkInfo.dstPath = (dir / "dst-link").string() + "/";
+  EXPECT_THROW(extract_extension_archive((dir / "ext-root.zip").string(), rootLinkInfo),
+               std::exception);
+  ASSERT_TRUE(fs::is_regular_file(dir / "outside" / "victim.txt"));
+  {
+    std::ifstream in(dir / "outside" / "victim.txt", std::ios::binary);
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    EXPECT_EQ("keep", content);
+  }
+  fs::remove_all(dir);
+}
+
+// Stripping info.commonPath cannot turn an archive entry into a rooted
+// or traversal path, nor delete existing files outside dstPath on rollback
+TEST(ExtensionPaths, CommonPathStripCannotEscapeOrDeleteOutside)
+{
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::canonical(fs::temp_directory_path()) /
+                       ("extension-commonpath-rollback-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  fs::create_directories(dir / "outside");
+  const fs::path victim = dir / "outside" / "victim.txt";
+  {
+    std::ofstream(victim, std::ios::binary) << "keep";
+  }
+
+  // Case 1: rooted entry after commonPath strip as first entry into non-existent dstPath
+  {
+    const std::string zip = make_zip_entries({ { "pkg/" + victim.string(), "escape" } }, false);
+    std::ofstream(dir / "ext-first.zip", std::ios::binary).write(zip.data(), zip.size());
+  }
+  {
+    ExtensionInfo info;
+    info.commonPath = "pkg/";
+    info.dstPath = (dir / "fresh-dst-1").string();
+    EXPECT_THROW(extract_extension_archive((dir / "ext-first.zip").string(), info), std::exception);
+    EXPECT_FALSE(fs::exists(dir / "fresh-dst-1"));
+    ASSERT_TRUE(fs::is_regular_file(victim));
+    std::ifstream in(victim, std::ios::binary);
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    EXPECT_EQ("keep", content);
+  }
+
+  // Case 2: rooted entry after an earlier valid entry rolls back newly created files cleanly
+  {
+    const std::string zip = make_zip_entries(
+      {
+        { "pkg/nested/a.lua", "--" },
+        { "pkg/" + victim.string(), "escape" },
+      },
+      false);
+    std::ofstream(dir / "ext-second.zip", std::ios::binary).write(zip.data(), zip.size());
+  }
+  {
+    ExtensionInfo info;
+    info.commonPath = "pkg/";
+    info.dstPath = (dir / "fresh-dst-2").string();
+    EXPECT_THROW(extract_extension_archive((dir / "ext-second.zip").string(), info),
+                 std::exception);
+    EXPECT_TRUE(fs::is_empty(dir / "fresh-dst-2"));
+    ASSERT_TRUE(fs::is_regular_file(victim));
+    std::ifstream in(victim, std::ios::binary);
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    EXPECT_EQ("keep", content);
+  }
+
+  // Case 3: relative traversal created by stripping commonPath without trailing separator
+  {
+    const std::string zip = make_zip_entries({ { "a../victim.txt", "escape" } }, false);
+    std::ofstream(dir / "ext-rel.zip", std::ios::binary).write(zip.data(), zip.size());
+  }
+  {
+    ExtensionInfo info;
+    info.commonPath = "a";
+    info.dstPath = (dir / "fresh-dst-3").string();
+    EXPECT_THROW(extract_extension_archive((dir / "ext-rel.zip").string(), info), std::exception);
+    EXPECT_FALSE(fs::exists(dir / "victim.txt"));
+    EXPECT_FALSE(fs::exists(dir / "fresh-dst-3"));
+  }
+  fs::remove_all(dir);
+}
+
+// Rollback after a failed extraction keeps pre-existing files and
+// directories while removing newly created nested files and folders
+TEST(ExtensionPaths, FailedExtractionKeepsPreExistingFiles)
+{
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::canonical(fs::temp_directory_path()) /
+                       ("extension-preexisting-rollback-" + std::to_string(::getpid()));
+  fs::remove_all(dir);
+  fs::create_directories(dir / "dst" / "kept");
+  {
+    std::ofstream(dir / "dst" / "kept" / "existing.lua", std::ios::binary) << "keep";
+  }
+  {
+    const std::string zip = make_zip_entries(
+      {
+        { "newdir/sub/new.lua", "--" },
+        { "kept/existing.lua", "updated" },
+      },
+      true);
+    std::ofstream(dir / "ext.zip", std::ios::binary).write(zip.data(), zip.size());
+  }
+
+  ExtensionInfo info;
+  info.dstPath = (dir / "dst").string();
+  EXPECT_THROW(extract_extension_archive((dir / "ext.zip").string(), info), std::exception);
+  EXPECT_FALSE(fs::exists(dir / "dst" / "newdir" / "sub" / "new.lua"));
+  EXPECT_FALSE(fs::exists(dir / "dst" / "newdir" / "sub"));
+  EXPECT_FALSE(fs::exists(dir / "dst" / "newdir"));
+  EXPECT_TRUE(fs::is_directory(dir / "dst" / "kept"));
+  EXPECT_TRUE(fs::is_regular_file(dir / "dst" / "kept" / "existing.lua"));
   fs::remove_all(dir);
 }
 
