@@ -53,9 +53,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #ifdef ENABLE_SCRIPTING
   #include "script/docobj.h"
@@ -1275,9 +1277,38 @@ bool is_safe_archive_entry(const std::string& filename)
   return true;
 }
 
+static bool path_components_contain_symlink(const std::filesystem::path& root,
+                                            const std::filesystem::path& rel)
+{
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::file_status rootSt = fs::symlink_status(root, ec);
+  if (rootSt.type() == fs::file_type::not_found)
+    return false;
+  if (ec || fs::is_symlink(rootSt))
+    return true;
+
+  fs::path cur = root;
+  for (const auto& part : rel) {
+    if (part.empty() || part == ".")
+      continue;
+    cur /= part;
+    ec.clear();
+    const fs::file_status st = fs::symlink_status(cur, ec);
+    if (st.type() == fs::file_type::not_found)
+      return false;
+    if (ec || fs::is_symlink(st))
+      return true;
+  }
+  return false;
+}
+
 base::paths extract_extension_archive(const std::string& zipFn, const ExtensionInfo& info)
 {
+  namespace fs = std::filesystem;
   base::paths installedFiles;
+  std::vector<fs::path> createdPaths;
+  const fs::path dstRoot = fs::u8path(base::remove_path_separator(info.dstPath));
 
   // Uncompress zipFn in info.dstPath. Each entry is checked as it is
   // read, so a file swapped after a first read can't bring in one
@@ -1322,7 +1353,41 @@ base::paths extract_extension_archive(const std::string& zipFn, const ExtensionI
           continue;
       }
 
-      installedFiles.push_back(fn);
+      // Record only path components that did not already exist before this
+      // entry, and never record anything under a pre-existing symlink.
+      const fs::path relPath = fs::u8path(fn);
+      std::vector<fs::path> pendingNewPaths;
+      {
+        std::error_code ec;
+        const fs::file_status rootSt = fs::symlink_status(dstRoot, ec);
+        const bool rootMissing = (rootSt.type() == fs::file_type::not_found);
+        if (rootMissing || (!ec && !fs::is_symlink(rootSt))) {
+          fs::path curRel;
+          fs::path curAbs = dstRoot;
+          bool belowNonExistent = rootMissing;
+          for (const auto& part : relPath) {
+            if (part.empty() || part == ".")
+              continue;
+            curRel /= part;
+            curAbs /= part;
+            if (belowNonExistent) {
+              pendingNewPaths.push_back(curRel);
+              continue;
+            }
+            ec.clear();
+            const fs::file_status st = fs::symlink_status(curAbs, ec);
+            if (st.type() == fs::file_type::not_found) {
+              belowNonExistent = true;
+              pendingNewPaths.push_back(curRel);
+            }
+            else if (ec || fs::is_symlink(st)) {
+              pendingNewPaths.clear();
+              break;
+            }
+          }
+        }
+      }
+      createdPaths.insert(createdPaths.end(), pendingNewPaths.begin(), pendingNewPaths.end());
 
       const std::string fullFn = base::join_path(info.dstPath, fn);
 #if _WIN32
@@ -1334,22 +1399,18 @@ base::paths extract_extension_archive(const std::string& zipFn, const ExtensionI
       LOG("EXT: Uncompressing file <%s> to <%s>\n", fn.c_str(), fullFn.c_str());
 
       out.writeEntry(in, entry);
+      installedFiles.push_back(fn);
     }
   }
-  catch (const std::exception& e) {
-    // Unwind installation as best we can
-    for (auto it = installedFiles.rbegin(); it != installedFiles.rend(); ++it) {
-      const std::string fullFn = base::join_path(info.dstPath, *it);
-      try {
-        if (base::is_directory(fullFn))
-          base::remove_directory(fullFn);
-        else if (base::is_file(fullFn))
-          base::delete_file(fullFn);
-      }
-      catch (...) {
-      }
+  catch (...) {
+    // Unwind only newly created paths without traversing symlinks.
+    for (auto it = createdPaths.rbegin(); it != createdPaths.rend(); ++it) {
+      if (path_components_contain_symlink(dstRoot, *it))
+        continue;
+      std::error_code ec;
+      fs::remove(dstRoot / *it, ec);
     }
-    throw base::Exception("Installation error: %s", e.what());
+    throw;
   }
 
   return installedFiles;
@@ -1422,14 +1483,14 @@ Extension* Extensions::installCompressedExtension(const std::string& zipFn,
   try {
     installedFiles = extract_extension_archive(zipFn, info);
   }
-  catch (...) {
+  catch (const std::exception& e) {
     // Attempt to delete the directory, but keep any user files.
     try {
       base::remove_directory(info.dstPath);
     }
     catch (...) {
     }
-    throw;
+    throw base::Exception("Installation error: %s", e.what());
   }
 
   // Save the list of installed files in "__info.json" file
