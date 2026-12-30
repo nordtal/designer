@@ -51,6 +51,7 @@
 #include "archive_entry.h"
 #include "json11.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <fstream>
 #include <sstream>
@@ -160,6 +161,9 @@ public:
   WriteArchive() : m_arch(nullptr), m_open(false)
   {
     m_arch = archive_write_disk_new();
+    archive_write_disk_set_options(m_arch,
+                                   ARCHIVE_EXTRACT_SECURE_SYMLINKS |
+                                     ARCHIVE_EXTRACT_SECURE_NODOTDOT);
     m_open = true;
   }
 
@@ -906,7 +910,7 @@ void Extension::initScripts()
     const std::string& fn = base::join_path(m_path, kPrefLua);
     if (base::is_file(fn)) {
       lua_rawgeti(L, LUA_REGISTRYINDEX, m_plugin.pluginRef);
-      if (luaL_loadfile(L, fn.c_str()) == LUA_OK) {
+      if (luaL_loadfilex(L, fn.c_str(), "t") == LUA_OK) {
         if (lua_pcall(L, 0, 1, 0) == LUA_OK) {
           lua_setfield(L, -2, "preferences");
         }
@@ -925,10 +929,21 @@ void Extension::initScripts()
     // Reset global init()/exit() functions
     engine->evalCode("init=nil exit=nil");
 
-    // Eval the code of the script (it should define an init() and an exit() function)
-    engine->evalFile(script.fn);
+    // Eval the code of the script (it should define an init() and an
+    // exit() function). The scripts that come with the app are
+    // trusted and define them in an environment of their own.
+    int env = LUA_NOREF;
+    engine->evalFile(script.fn, {}, isBuiltinExtension() ? &env : nullptr);
+    auto getFunction = [L, env](const char* name) {
+      if (env == LUA_NOREF || env == LUA_REFNIL)
+        return lua_getglobal(L, name);
+      lua_rawgeti(L, LUA_REGISTRYINDEX, env);
+      const int type = lua_getfield(L, -1, name);
+      lua_remove(L, -2);
+      return type;
+    };
 
-    if (lua_getglobal(L, "exit") == LUA_TFUNCTION) {
+    if (getFunction("exit") == LUA_TFUNCTION) {
       // Save a reference to the exit() function of this script
       script.exitFunctionRef = luaL_ref(L, LUA_REGISTRYINDEX);
     }
@@ -937,7 +952,7 @@ void Extension::initScripts()
     }
 
     // Call the init() function of this script with a Plugin object as first parameter
-    if (lua_getglobal(L, "init") == LUA_TFUNCTION) {
+    if (getFunction("init") == LUA_TFUNCTION) {
       // Call init(plugin)
       lua_rawgeti(L, LUA_REGISTRYINDEX, m_plugin.pluginRef);
       lua_pcall(L, 1, 1, 0);
@@ -946,7 +961,11 @@ void Extension::initScripts()
     else {
       lua_pop(L, 1);
     }
+    luaL_unref(L, LUA_REGISTRYINDEX, env);
   }
+
+  // Other scripts don't get to call the functions of this extension
+  engine->evalCode("init=nil exit=nil");
 }
 
 void Extension::exitScripts()
@@ -1060,6 +1079,15 @@ Extensions::Extensions()
     LOG("EXT: User extensions path '%s'\n", m_userExtensionsPath.c_str());
   }
 
+  // Only the extensions in the data folder of the app come with it
+  base::paths appDirs;
+  {
+    ResourceFinder rf(false);
+    rf.includeAppDataDir("extensions");
+    while (rf.next())
+      appDirs.push_back(base::normalize_path(rf.filename()));
+  }
+
   ResourceFinder rf;
   rf.includeUserDir("extensions");
   rf.includeDataDir("extensions");
@@ -1076,7 +1104,9 @@ Extensions::Extensions()
     std::sort(extensions.begin(), extensions.end());
     for (const auto& folder : extensions) {
       const auto dir = base::join_path(extensionsDir, folder);
-      const bool isBuiltinExtension = (m_userExtensionsPath != base::get_file_path(dir));
+      const bool isBuiltinExtension = std::find(appDirs.begin(),
+                                                appDirs.end(),
+                                                base::normalize_path(extensionsDir)) != appDirs.end();
 
       auto fullFn = base::join_path(dir, kPackageJson);
       fullFn = base::normalize_path(fullFn);
@@ -1105,8 +1135,14 @@ Extensions::~Extensions()
 
 void Extensions::executeInitActions()
 {
-  for (const auto& ext : m_extensions)
-    ext->executeInitActions();
+  // The extensions that come with the app first, so their scripts
+  // start before another script can replace a global function
+  for (const bool builtin : { true, false }) {
+    for (const auto& ext : m_extensions) {
+      if (ext->isBuiltinExtension() == builtin)
+        ext->executeInitActions();
+    }
+  }
 
   ScriptsChange(nullptr);
 }
@@ -1216,6 +1252,109 @@ void Extensions::uninstallExtension(Extension* extension, const DeletePluginPref
   delete extension;
 }
 
+bool is_valid_extension_name(const std::string& name)
+{
+  return !name.empty() && name != "." && name.find_first_of("/\\:") == std::string::npos &&
+         name.find("..") == std::string::npos;
+}
+
+bool is_safe_archive_entry(const std::string& filename)
+{
+  if (filename.empty() || filename[0] == '/' || filename[0] == '\\' ||
+      filename.find(':') != std::string::npos)
+    return false;
+  std::size_t start = 0;
+  while (start <= filename.size()) {
+    std::size_t end = filename.find_first_of("/\\", start);
+    if (end == std::string::npos)
+      end = filename.size();
+    if (filename.compare(start, end - start, "..") == 0)
+      return false;
+    start = end + 1;
+  }
+  return true;
+}
+
+base::paths extract_extension_archive(const std::string& zipFn, const ExtensionInfo& info)
+{
+  base::paths installedFiles;
+
+  // Uncompress zipFn in info.dstPath. Each entry is checked as it is
+  // read, so a file swapped after a first read can't bring in one
+  // that was never checked: every file lands inside info.dstPath, no
+  // "..", no absolute path and no link that could point elsewhere.
+  try {
+    ReadArchive in(zipFn);
+    WriteArchive out;
+
+    archive_entry* entry;
+    while ((entry = in.readEntry()) != nullptr) {
+      const char* entryFnPtr = archive_entry_pathname(entry);
+      if (!entryFnPtr)
+        continue;
+
+      const auto type = archive_entry_filetype(entry);
+      if (!is_safe_archive_entry(entryFnPtr) || archive_entry_hardlink(entry) ||
+          (type != AE_IFREG && type != AE_IFDIR)) {
+        throw base::Exception("The extension has a file outside its folder: '%s'", entryFnPtr);
+      }
+
+      // Fix the entry filename to write the file in the disk
+      std::string fn = entryFnPtr;
+
+      LOG("EXT: Original filename in zip <%s>...\n", fn.c_str());
+
+      // Do not install __info.json file if it's inside the .zip as
+      // some users are distributing extensions with the __info.json
+      // file inside.
+      if (base::string_to_lower(base::get_file_name(fn)) == kInfoJson) {
+        LOG("EXT: Ignoring <%s>...\n", fn.c_str());
+        continue;
+      }
+
+      if (!info.commonPath.empty()) {
+        // Check mismatch with package.json common path
+        if (fn.compare(0, info.commonPath.size(), info.commonPath) != 0)
+          continue;
+
+        fn.erase(0, info.commonPath.size());
+        if (fn.empty())
+          continue;
+      }
+
+      installedFiles.push_back(fn);
+
+      const std::string fullFn = base::join_path(info.dstPath, fn);
+#if _WIN32
+      archive_entry_copy_pathname_w(entry, base::from_utf8(fullFn).c_str());
+#else
+      archive_entry_set_pathname(entry, fullFn.c_str());
+#endif
+
+      LOG("EXT: Uncompressing file <%s> to <%s>\n", fn.c_str(), fullFn.c_str());
+
+      out.writeEntry(in, entry);
+    }
+  }
+  catch (const std::exception& e) {
+    // Unwind installation as best we can
+    for (auto it = installedFiles.rbegin(); it != installedFiles.rend(); ++it) {
+      const std::string fullFn = base::join_path(info.dstPath, *it);
+      try {
+        if (base::is_directory(fullFn))
+          base::remove_directory(fullFn);
+        else if (base::is_file(fullFn))
+          base::delete_file(fullFn);
+      }
+      catch (...) {
+      }
+    }
+    throw base::Exception("Installation error: %s", e.what());
+  }
+
+  return installedFiles;
+}
+
 ExtensionInfo Extensions::getCompressedExtensionInfo(const std::string& zipFn) const
 {
   ExtensionInfo info;
@@ -1266,6 +1405,8 @@ ExtensionInfo Extensions::getCompressedExtensionInfo(const std::string& zipFn) c
         }
       }
       info.name = json["name"].string_value();
+      if (!is_valid_extension_name(info.name))
+        throw base::Exception("The extension has an invalid name: '%s'", info.name.c_str());
       info.version = json["version"].string_value();
       info.dstPath = base::join_path(m_userExtensionsPath, info.name);
     }
@@ -1278,74 +1419,17 @@ Extension* Extensions::installCompressedExtension(const std::string& zipFn,
                                                   const ExtensionInfo& info)
 {
   base::paths installedFiles;
-
-  // Uncompress zipFn in info.dstPath
   try {
-    ReadArchive in(zipFn);
-    WriteArchive out;
-
-    archive_entry* entry;
-    while ((entry = in.readEntry()) != nullptr) {
-      const char* entryFnPtr = archive_entry_pathname(entry);
-      if (!entryFnPtr)
-        continue;
-
-      // Fix the entry filename to write the file in the disk
-      std::string fn = base::normalize_path(entryFnPtr);
-
-      LOG("EXT: Original filename in zip <%s>...\n", fn.c_str());
-
-      // Do not install __info.json file if it's inside the .zip as
-      // some users are distributing extensions with the __info.json
-      // file inside.
-      if (base::string_to_lower(base::get_file_name(fn)) == kInfoJson) {
-        LOG("EXT: Ignoring <%s>...\n", fn.c_str());
-        continue;
-      }
-
-      if (!info.commonPath.empty()) {
-        // Check mismatch with package.json common path
-        if (fn.compare(0, info.commonPath.size(), info.commonPath) != 0)
-          continue;
-
-        fn.erase(0, info.commonPath.size());
-        if (fn.empty())
-          continue;
-      }
-
-      installedFiles.push_back(fn);
-
-      const std::string fullFn = base::normalize_path(base::join_path(info.dstPath, fn));
-
-      // Prevent path traversal
-      if (fullFn.rfind(info.dstPath, 0) != 0)
-        throw base::Exception("Invalid file in extension archive");
-
-#if _WIN32
-      archive_entry_copy_pathname_w(entry, base::from_utf8(fullFn).c_str());
-#else
-      archive_entry_set_pathname(entry, fullFn.c_str());
-#endif
-
-      LOG("EXT: Uncompressing file <%s> to <%s>\n", fn.c_str(), fullFn.c_str());
-
-      out.writeEntry(in, entry);
-    }
+    installedFiles = extract_extension_archive(zipFn, info);
   }
-  catch (const std::exception& e) {
-    // Unwind installation as best we can
-    for (const auto& file : installedFiles) {
-      const auto fn = base::join_path(info.dstPath, file);
-      if (base::is_file(fn))
-        base::delete_file(fn);
-    }
+  catch (...) {
     // Attempt to delete the directory, but keep any user files.
     try {
       base::remove_directory(info.dstPath);
     }
     catch (...) {
     }
-    throw base::Exception("Installation error: %s", e.what());
+    throw;
   }
 
   // Save the list of installed files in "__info.json" file

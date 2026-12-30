@@ -21,6 +21,7 @@
 #include "app/script/luacpp.h"
 #include "app/script/require.h"
 #include "app/script/security.h"
+#include "app/script/trust.h"
 #include "app/sprite_sheet_type.h"
 #include "app/tilemap_mode.h"
 #include "app/tileset_mode.h"
@@ -125,7 +126,7 @@ int dofile(lua_State* L)
   }
 
   lua_settop(L, 1);
-  if (luaL_loadfile(L, fname.c_str()) != LUA_OK)
+  if (luaL_loadfilex(L, fname.c_str(), "t") != LUA_OK)
     return lua_error(L);
   {
     AddScriptFilename add(fname);
@@ -189,6 +190,7 @@ void register_palette_class(lua_State* L);
 void register_palettes_class(lua_State* L);
 void register_plugin_class(lua_State* L);
 void register_point_class(lua_State* L);
+void register_process_class(lua_State* L);
 void register_properties_class(lua_State* L);
 void register_range_class(lua_State* L);
 void register_rect_class(lua_State* L);
@@ -244,9 +246,6 @@ Engine::Engine() : L(luaL_newstate()), m_delegate(nullptr), m_printLastResult(fa
 
   // Enhance require() function for plugins
   custom_require_function(L);
-
-  // Generic code used by metatables
-  run_mt_index_code(L);
 
   // Register global objects (app, json)
   register_app_object(L);
@@ -505,6 +504,7 @@ Engine::Engine() : L(luaL_newstate()), m_delegate(nullptr), m_printLastResult(fa
   register_palettes_class(L);
   register_plugin_class(L);
   register_point_class(L);
+  register_process_class(L);
   register_properties_class(L);
   register_range_class(L);
   register_rect_class(L);
@@ -529,6 +529,9 @@ Engine::Engine() : L(luaL_newstate()), m_delegate(nullptr), m_printLastResult(fa
 #if ENABLE_WEBSOCKET
   register_websocket_class(L);
 #endif
+
+  // Last, before any script runs
+  prepare_trust(L);
 
   // Check that we have a clean start (without dirty in the stack)
   ASSERT(lua_gettop(L) == top);
@@ -569,11 +572,16 @@ void Engine::printLastResult()
   m_printLastResult = true;
 }
 
-bool Engine::evalCode(const std::string& code, const std::string& filename)
+bool Engine::evalCode(const std::string& code, const std::string& filename, int* trustedEnv)
 {
   bool ok = true;
   try {
-    if (luaL_loadbuffer(L, code.c_str(), code.size(), filename.c_str()) || lua_pcall(L, 0, 1, 0)) {
+    const int status = luaL_loadbufferx(L, code.c_str(), code.size(), filename.c_str(), "t");
+    if (status == LUA_OK && trustedEnv) {
+      trust_chunk(L, -1);
+      *trustedEnv = luaL_ref(L, LUA_REGISTRYINDEX);
+    }
+    if (status != LUA_OK || lua_pcall(L, 0, 1, 0)) {
       const char* s = lua_tostring(L, -1);
       if (s)
         onConsoleError(s);
@@ -621,7 +629,7 @@ void Engine::handleException(const std::exception& ex)
   onConsoleError(msg.c_str());
 }
 
-bool Engine::evalFile(const std::string& filename, const Params& params)
+bool Engine::evalFile(const std::string& filename, const Params& params, int* trustedEnv)
 {
   std::stringstream buf;
   {
@@ -639,7 +647,7 @@ bool Engine::evalFile(const std::string& filename, const Params& params)
   if (g_debuggerDelegate)
     g_debuggerDelegate->startFile(absFilename, buf.str());
 
-  bool result = evalCode(buf.str(), "@" + absFilename);
+  bool result = evalCode(buf.str(), "@" + absFilename, trustedEnv);
 
   if (g_debuggerDelegate)
     g_debuggerDelegate->endFile(absFilename);

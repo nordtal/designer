@@ -14,7 +14,9 @@ class Widget;
 }
 
 namespace app {
+class DocView;
 class InputChainElement;
+class SidePanel;
 class Workspace;
 
 class WorkspaceView {
@@ -45,6 +47,20 @@ public:
   virtual void onTabPopup(Workspace* workspace) = 0;
 
   virtual InputChainElement* onGetInputChainElement() { return nullptr; }
+
+  // The view of a document that this view shows, if any. A view can
+  // show a document without being a DocView, e.g. a script tab with
+  // an embedded editor.
+  virtual DocView* docView() { return nullptr; }
+
+  // Deletes a document view that this view hosts (see
+  // DocView::setHost()), because its document closes or another view
+  // embeds it.
+  virtual void removeEmbeddedView(DocView* view) {}
+
+  // The panel that the main window docks while this view is active,
+  // if any.
+  virtual SidePanel* sidePanel() { return nullptr; }
 };
 
 } // namespace app

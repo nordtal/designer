@@ -13,13 +13,19 @@
 #include "app/color.h"
 #include "app/context.h"
 #include "app/doc.h"
+#include "app/extensions.h"
 #include "app/file_selector.h"
+#include "app/kiosk.h"
 #include "app/script/canvas_widget.h"
+#include "app/script/docobj.h"
 #include "app/script/engine.h"
 #include "app/script/graphics_context.h"
 #include "app/script/keys.h"
 #include "app/script/luacpp.h"
 #include "app/script/tabs_widget.h"
+#include "app/script/tree_widget.h"
+#include "app/script/trust.h"
+#include "app/script/workspace_tab.h"
 #include "app/ui/color_button.h"
 #include "app/ui/color_shades.h"
 #include "app/ui/editor/editor.h"
@@ -27,9 +33,11 @@
 #include "app/ui/filename_field.h"
 #include "app/ui/main_window.h"
 #include "app/ui/window_with_hand.h"
+#include "app/ui/workspace.h"
 #include "base/fs.h"
 #include "base/paths.h"
 #include "base/remove_from_container.h"
+#include "doc/sprite.h"
 #include "os/system.h"
 #include "ui/app_state.h"
 #include "ui/box.h"
@@ -52,7 +60,9 @@
 
 #include "fmt/format.h"
 
+#include <algorithm>
 #include <map>
+#include <memory>
 #include <stack>
 #include <string>
 #include <vector>
@@ -155,6 +165,18 @@ struct Dialog {
   int showRef = LUA_REFNIL;
   lua_State* L = nullptr;
 
+  // The workspace tab of a Dialog{ tab=true }, which shows the
+  // dialog's grid instead of the window.
+  std::unique_ptr<WorkspaceTab> tab;
+
+  // Set once close_all_dialogs() closed it.
+  bool closedAtExit = false;
+
+  // The grid of the side panel of a Dialog{ tab=true }, which holds
+  // the widgets added after Dialog:panel{}, or after Dialog:splitter{}
+  // once there's one.
+  ui::Grid* panelGrid = nullptr;
+
   Dialog(const ui::Window::Type windowType, const std::string& title, bool sizeable)
     : window(windowType, title)
     , currentGrid(window.grid())
@@ -163,7 +185,19 @@ struct Dialog {
     all_dialogs.push_back(this);
   }
 
-  ~Dialog() { base::remove_from_container(all_dialogs, this); }
+  ~Dialog()
+  {
+    tab.reset();
+    base::remove_from_container(all_dialogs, this);
+  }
+
+  void makeTab(const std::string& title, bool closable)
+  {
+    tab = std::make_unique<WorkspaceTab>(window.grid(), [this] { window.closeWindow(nullptr); });
+    tab->setText(title);
+    tab->setClosable(closable);
+    window.Close.connect([this](ui::CloseEvent&) { tab->closeTab(); });
+  }
 
   ui::View* view() { return window.view(); }
 
@@ -354,6 +388,8 @@ int Dialog_new(lua_State* L)
   std::string title = "Script";
   bool sizeable = true;
   int autofit = kDefaultAutofit;
+  bool tab = false;
+  bool closable = true;
   if (lua_isstring(L, 1)) {
     title = lua_tostring(L, 1);
   }
@@ -377,6 +413,17 @@ int Dialog_new(lua_State* L)
     if (type != LUA_TNIL) {
       autofit = lua_tointeger(L, -1);
     }
+    lua_pop(L, 1);
+
+    type = lua_getfield(L, 1, "tab");
+    tab = (type != LUA_TNIL && lua_toboolean(L, -1));
+    lua_pop(L, 1);
+    // In the kiosk only a script that comes with the app opens a tab
+    if (tab && kiosk::active() && !is_trusted_call(L))
+      return luaL_error(L, "the kiosk opens no tab for this script");
+
+    type = lua_getfield(L, 1, "closable");
+    closable = (type == LUA_TNIL || lua_toboolean(L, -1));
     lua_pop(L, 1);
   }
 
@@ -417,6 +464,9 @@ int Dialog_new(lua_State* L)
     lua_pop(L, 1);
   }
 
+  if (tab)
+    dlg->makeTab(title, closable);
+
   // The showRef must be the last reference to the dialog to be
   // unreferenced after the window is closed (that's why this is the
   // last connection to ui::Window::Close)
@@ -438,6 +488,13 @@ int Dialog_show(lua_State* L)
 {
   auto dlg = get_obj<Dialog>(L, 1);
   dlg->refShow(L);
+
+  // A tab opens beside the others and never waits
+  if (dlg->tab) {
+    dlg->tab->openTab();
+    lua_pushvalue(L, 1);
+    return 1;
+  }
 
   gfx::Rect initialBounds;
 
@@ -599,8 +656,9 @@ int Dialog_add_widget(lua_State* L, Widget* widget)
   std::string id;
   bool visible = true;
   bool hexpand = true;
-  // Canvas is vertically expansive by default too
-  bool vexpand = (widget->type() == Canvas::Type());
+  // Canvas and Tree are vertically expansive by default too
+  bool vexpand = (widget->type() == Canvas::Type() || widget->type() == Tree::Type() ||
+                  (dlg->tab && widget == dlg->tab->editorSlot()));
 
   // This is to separate different kind of widgets without label in
   // different rows. Separator widgets will always create a new row.
@@ -621,6 +679,10 @@ int Dialog_add_widget(lua_State* L, Widget* widget)
     if (type == LUA_TSTRING) {
       if (auto s = lua_tostring(L, -1)) {
         id = s;
+        if (dlg->tab && dlg->tab->sidePanel() && dlg->tab->sidePanel()->id() == id) {
+          delete widget;
+          return luaL_error(L, "the id \"%s\" is the side panel's", s);
+        }
         widget->setId(s);
         dlg->dataWidgets[id] = widget;
       }
@@ -678,8 +740,10 @@ int Dialog_add_widget(lua_State* L, Widget* widget)
         dlg->labelWidgets[id] = labelWidget;
     }
     else {
-      // For tabs and separators, we don't want the empty space of an unspecified label.
-      if (widget->type() != Tabs::Type() && widget->type() != ui::kSeparatorWidget) {
+      // For tabs and separators, we don't want the empty space of an
+      // unspecified label, nor in the narrow side panel.
+      if (widget->type() != Tabs::Type() && widget->type() != ui::kSeparatorWidget &&
+          dlg->currentGrid != dlg->panelGrid) {
         dlg->currentGrid->addChildInCell(new ui::HBox, 1, 1, ui::LEFT | ui::TOP);
       }
     }
@@ -688,11 +752,14 @@ int Dialog_add_widget(lua_State* L, Widget* widget)
     if (widget->type() == ui::kButtonWidget)
       hbox->enableFlags(ui::HOMOGENEOUS);
 
-    // For tabs and unlabeled separators, we don't want the empty space of an unspecified label, so
+    // For tabs, unlabeled separators and unlabeled widgets of the side
+    // panel, we don't want the empty space of an unspecified label, so
     // span 2 columns.
-    const int hspan =
-      ((widget->type() == Tabs::Type()) || (widget->type() == ui::kSeparatorWidget && !label) ? 2 :
-                                                                                                1);
+    const int hspan = ((widget->type() == Tabs::Type()) ||
+                           (!label && (widget->type() == ui::kSeparatorWidget ||
+                                       dlg->currentGrid == dlg->panelGrid)) ?
+                         2 :
+                         1);
     dlg->currentGrid->addChildInCell(hbox,
                                      hspan,
                                      1,
@@ -835,7 +902,15 @@ int Dialog_button_base(lua_State* L, T** outputWidget = nullptr)
   }
 
   if (closeWindowByDefault) {
-    widget->Click.connect([widget]() { widget->closeWindow(); });
+    // The widgets of a tab aren't inside the dialog's window. A tab
+    // that can't be closed only closes with Dialog:close().
+    if (dlg->tab)
+      widget->Click.connect([dlg, widget]() {
+        if (dlg->tab->isTabClosable())
+          dlg->window.closeWindow(widget);
+      });
+    else
+      widget->Click.connect([widget]() { widget->closeWindow(); });
   }
   if (widget->type() == ui::kButtonWidget || widget->type() == ui::kMenuItemWidget) {
     widget->Click.connect([dlg, widget]() { dlg->lastButton = widget; });
@@ -1285,6 +1360,9 @@ static void fill_mousemessage_values(lua_State* L, const ui::MouseMessage* msg)
 
     lua_pushnumber(L, msg->wheelDelta().y);
     lua_setfield(L, -2, "deltaY");
+
+    lua_pushboolean(L, msg->preciseWheel());
+    lua_setfield(L, -2, "precise");
   }
 }
 
@@ -1416,6 +1494,319 @@ int Dialog_canvas(lua_State* L)
   return Dialog_add_widget(L, widget);
 }
 
+void parse_tree_nodes(lua_State* L, int idx, TreeNodes& out);
+
+// Reads the fields of one node from the table at the given index.
+// The children go to "children" if it's given, or to the node.
+void parse_tree_node(lua_State* L, int idx, TreeNode* node, TreeNodes* children, bool* hasChildren)
+{
+  idx = lua_absindex(L, idx);
+
+  if (lua_getfield(L, idx, "id") == LUA_TSTRING)
+    node->id = lua_tostring(L, -1);
+  lua_pop(L, 1);
+
+  for (auto [name, field] : { std::pair("text", &node->text),
+                              std::pair("icon", &node->icon),
+                              std::pair("badge", &node->badge) }) {
+    const int type = lua_getfield(L, idx, name);
+    if (type == LUA_TSTRING || type == LUA_TNUMBER)
+      *field = lua_tostring(L, -1);
+    else if (type == LUA_TBOOLEAN && !lua_toboolean(L, -1))
+      field->clear();
+    lua_pop(L, 1);
+  }
+
+  if (lua_getfield(L, idx, "expanded") == LUA_TBOOLEAN) {
+    node->expanded = lua_toboolean(L, -1);
+    node->expandedSet = true;
+  }
+  lua_pop(L, 1);
+
+  if (lua_getfield(L, idx, "children") == LUA_TTABLE) {
+    parse_tree_nodes(L, -1, children ? *children : node->children);
+    if (hasChildren)
+      *hasChildren = true;
+  }
+  lua_pop(L, 1);
+}
+
+void parse_tree_nodes(lua_State* L, int idx, TreeNodes& out)
+{
+  idx = lua_absindex(L, idx);
+  for (int i = 1;; ++i) {
+    const int type = lua_geti(L, idx, i);
+    if (type == LUA_TNIL) {
+      lua_pop(L, 1);
+      break;
+    }
+    if (type == LUA_TTABLE) {
+      auto node = std::make_unique<TreeNode>();
+      parse_tree_node(L, -1, node.get(), nullptr, nullptr);
+      out.push_back(std::move(node));
+    }
+    lua_pop(L, 1);
+  }
+}
+
+int Dialog_tree(lua_State* L)
+{
+  auto widget = new Tree;
+
+  if (lua_istable(L, 2)) {
+    if (lua_getfield(L, 2, "nodes") == LUA_TTABLE) {
+      TreeNodes nodes;
+      parse_tree_nodes(L, -1, nodes);
+      widget->model().setChildren(nullptr, std::move(nodes));
+    }
+    lua_pop(L, 1);
+
+    if (lua_getfield(L, 2, "onchange") == LUA_TFUNCTION) {
+      Dialog_connect_signal(L, 1, widget->model().Change, [](lua_State* L, TreeNode* node) {
+        lua_pushstring(L, node->id.c_str());
+        lua_setfield(L, -2, "node");
+      });
+    }
+    lua_pop(L, 1);
+
+    if (lua_getfield(L, 2, "onexpand") == LUA_TFUNCTION) {
+      Dialog_connect_signal(L, 1, widget->model().Expand, [](lua_State* L, TreeNode* node, bool expanded) {
+        lua_pushstring(L, node->id.c_str());
+        lua_setfield(L, -2, "node");
+        lua_pushboolean(L, expanded);
+        lua_setfield(L, -2, "expanded");
+      });
+    }
+    lua_pop(L, 1);
+
+    if (lua_getfield(L, 2, "oncontextmenu") == LUA_TFUNCTION) {
+      Dialog_connect_signal(L, 1, widget->model().ContextMenu, [](lua_State* L, TreeNode* node) {
+        lua_pushstring(L, node->id.c_str());
+        lua_setfield(L, -2, "node");
+      });
+    }
+    lua_pop(L, 1);
+
+    if (lua_getfield(L, 2, "width") == LUA_TNUMBER)
+      widget->setPreferredWidth(lua_tointeger(L, -1) * ui::guiscale());
+    lua_pop(L, 1);
+
+    if (lua_getfield(L, 2, "height") == LUA_TNUMBER)
+      widget->setMinSize(gfx::Size(0, lua_tointeger(L, -1) * ui::guiscale()));
+    lua_pop(L, 1);
+  }
+
+  return Dialog_add_widget(L, widget);
+}
+
+Tree* Dialog_find_tree(lua_State* L, Dialog* dlg, const char* method)
+{
+  const char* id = nullptr;
+  if (lua_getfield(L, 2, "id") == LUA_TSTRING)
+    id = lua_tostring(L, -1);
+  lua_pop(L, 1);
+  if (!id) {
+    luaL_error(L, "Dialog:%s{} needs the id of a tree", method);
+    return nullptr;
+  }
+  auto widget = dlg->findDataWidgetById(id);
+  if (!widget || widget->type() != Tree::Type()) {
+    luaL_error(L, "Given id=\"%s\" in Dialog:%s{} is not a tree", id, method);
+    return nullptr;
+  }
+  return static_cast<Tree*>(widget);
+}
+
+// Dialog:modifyNode{ id=treeId, node=nodeId, text, icon, badge, expanded, children }
+int Dialog_modifyNode(lua_State* L)
+{
+  auto dlg = get_obj<Dialog>(L, 1);
+  luaL_checktype(L, 2, LUA_TTABLE);
+  Tree* tree = Dialog_find_tree(L, dlg, "modifyNode");
+
+  std::string nodeId;
+  if (lua_getfield(L, 2, "node") == LUA_TSTRING)
+    nodeId = lua_tostring(L, -1);
+  lua_pop(L, 1);
+  TreeNode* node = tree->model().findNode(nodeId);
+  if (!node)
+    return luaL_error(L, "Given node=\"%s\" in Dialog:modifyNode{} not found", nodeId.c_str());
+
+  // The node keeps its ID, a new "id" field names the tree
+  const std::string oldId = node->id;
+  TreeNodes children;
+  bool hasChildren = false;
+  parse_tree_node(L, 2, node, &children, &hasChildren);
+  node->id = oldId;
+
+  if (hasChildren)
+    tree->model().setChildren(node, std::move(children));
+  else
+    tree->model().nodeChanged();
+
+  lua_pushvalue(L, 1);
+  return 1;
+}
+
+// Gets the document of a "sprite" field: a Sprite, or false/nil for none
+Doc* get_editor_doc(lua_State* L, int index)
+{
+  if (lua_isnil(L, index) || (lua_isboolean(L, index) && !lua_toboolean(L, index)))
+    return nullptr;
+  auto sprite = get_docobj<doc::Sprite>(L, index);
+  return static_cast<Doc*>(sprite->document());
+}
+
+int Dialog_editor(lua_State* L)
+{
+  auto dlg = get_obj<Dialog>(L, 1);
+  if (!dlg->tab)
+    return luaL_error(L, "Dialog:editor{} needs a Dialog{ tab=true }");
+  if (dlg->tab->editorSlot())
+    return luaL_error(L, "a Dialog has one editor at most");
+
+  // Read before the slot exists, as it can raise an error
+  Doc* doc = nullptr;
+  if (lua_istable(L, 2)) {
+    lua_getfield(L, 2, "sprite");
+    doc = get_editor_doc(L, -1);
+    lua_pop(L, 1);
+  }
+
+  auto slot = new ui::VBox;
+  dlg->tab->setEditorSlot(slot);
+  dlg->tab->setDocument(doc);
+
+  if (lua_istable(L, 2)) {
+    if (lua_getfield(L, 2, "onchange") == LUA_TFUNCTION)
+      Dialog_connect_signal(L, 1, dlg->tab->DocumentChange, [](lua_State*) {});
+    lua_pop(L, 1);
+  }
+  return Dialog_add_widget(L, slot);
+}
+
+// The name of the extension that the calling script belongs to, or
+// nothing for a script of its own
+std::string caller_extension(lua_State* L)
+{
+  lua_Debug ar;
+  if (!lua_getstack(L, 1, &ar) || !lua_getinfo(L, "S", &ar) || ar.source[0] != '@')
+    return std::string();
+
+  const std::string file = base::normalize_path(ar.source + 1);
+  for (const Extension* ext : App::instance()->extensions()) {
+    std::string dir = base::normalize_path(ext->path());
+    if (!dir.empty() && dir.back() != base::path_separator)
+      dir.push_back(base::path_separator);
+    if (file.compare(0, dir.size(), dir) == 0)
+      return ext->name();
+  }
+  return std::string();
+}
+
+int get_panel_side(lua_State* L, int index)
+{
+  static const char* const sides[] = { "left", "right", nullptr };
+  return (luaL_checkoption(L, index, nullptr, sides) == 0 ? ui::LEFT : ui::RIGHT);
+}
+
+void update_side_panel(Dialog* dlg)
+{
+  // The main window docks the panel while its tab is open
+  if (dlg->tab->parent())
+    App::instance()->mainWindow()->updateSidePanel();
+}
+
+int Dialog_panel(lua_State* L)
+{
+  auto dlg = get_obj<Dialog>(L, 1);
+  if (!dlg->tab)
+    return luaL_error(L, "Dialog:panel{} needs a Dialog{ tab=true }");
+  if (dlg->tab->sidePanel())
+    return luaL_error(L, "a Dialog has one side panel at most");
+
+  // Read before the panel exists, as it can raise an error
+  int side = ui::LEFT;
+  int width = 0;
+  const char* id = nullptr;
+  if (lua_istable(L, 2)) {
+    if (lua_getfield(L, 2, "side") != LUA_TNIL)
+      side = get_panel_side(L, -1);
+    lua_pop(L, 1);
+    if (lua_getfield(L, 2, "width") != LUA_TNIL)
+      width = lua_tointeger(L, -1);
+    lua_pop(L, 1);
+    if (lua_getfield(L, 2, "id") == LUA_TSTRING)
+      id = lua_tostring(L, -1);
+    lua_pop(L, 1);
+  }
+
+  if (id && dlg->dataWidgets.count(id))
+    return luaL_error(L, "the id \"%s\" of the side panel is taken", id);
+
+  // The panel keeps its width under its id across restarts, or under
+  // the dialog's title for the session, apart from other plugins
+  const std::string owner = caller_extension(L);
+  SidePanel* panel = dlg->tab->makeSidePanel();
+  if (id) {
+    panel->setId(id);
+    dlg->dataWidgets[id] = panel;
+    panel->setWidthKey(owner.empty() ? id : owner + ":" + id, true);
+  }
+  else {
+    panel->setWidthKey(owner + "\n" + dlg->window.text(), false);
+  }
+  panel->setSide(side);
+  panel->setDefaultWidth(width);
+
+  // The widgets from here on go into the panel
+  auto grid = new ui::Grid(2, false);
+  grid->setExpansive(true);
+  panel->addChild(grid);
+  dlg->panelGrid = grid;
+  dlg->currentGrid = grid;
+  dlg->hbox = nullptr;
+
+  update_side_panel(dlg);
+  lua_pushvalue(L, 1);
+  return 1;
+}
+
+int Dialog_splitter(lua_State* L)
+{
+  auto dlg = get_obj<Dialog>(L, 1);
+  if (!dlg->panelGrid)
+    return luaL_error(L, "Dialog:splitter{} needs a Dialog:panel{} before it");
+  if (dlg->wipTab)
+    return luaL_error(L, "Dialog:splitter{} can't be between Dialog:tab{} and Dialog:endtabs{}");
+  SidePanel* panel = dlg->tab->sidePanel();
+  if (dlg->panelGrid->parent() != panel)
+    return luaL_error(L, "a side panel has one splitter at most");
+
+  // With beside=true the widgets from here on go right of the
+  // splitter, otherwise below it
+  bool beside = false;
+  if (lua_istable(L, 2)) {
+    lua_getfield(L, 2, "beside");
+    beside = lua_toboolean(L, -1);
+    lua_pop(L, 1);
+  }
+
+  auto grid = new ui::Grid(2, false);
+  grid->setExpansive(true);
+  panel->split(dlg->panelGrid, grid, beside);
+  dlg->panelGrid = grid;
+  dlg->currentGrid = grid;
+  dlg->hbox = nullptr;
+
+  if (panel->parent()) {
+    panel->layout();
+    panel->invalidate();
+  }
+  lua_pushvalue(L, 1);
+  return 1;
+}
+
 int Dialog_tab(lua_State* L)
 {
   auto dlg = get_obj<Dialog>(L, 1);
@@ -1519,7 +1910,7 @@ int Dialog_endtabs(lua_State* L)
   dlg->wipTab->selectTab(selectedTab);
 
   auto newTab = dlg->wipTab;
-  dlg->currentGrid = dlg->window.grid();
+  dlg->currentGrid = (dlg->panelGrid ? dlg->panelGrid : dlg->window.grid());
   dlg->wipTab = nullptr;
 
   return Dialog_add_widget(L, newTab);
@@ -1531,6 +1922,8 @@ int Dialog_modify(lua_State* L)
   if (lua_istable(L, 2)) {
     const char* id = nullptr;
     bool relayout = false;
+    // The side panel docks again at another side or width
+    bool movePanel = false;
 
     int type = lua_getfield(L, 2, "id");
     if (type != LUA_TNIL)
@@ -1547,6 +1940,12 @@ int Dialog_modify(lua_State* L)
       }
       if (const char* s = lua_tostring(L, -1)) {
         dlg->window.setText(s);
+        if (dlg->tab) {
+          dlg->tab->setText(s);
+          // The workspace is gone while the app ends
+          if (Workspace* workspace = App::instance()->workspace())
+            workspace->updateTabs();
+        }
         relayout = true;
       }
       lua_pop(L, 1);
@@ -1715,13 +2114,67 @@ int Dialog_modify(lua_State* L)
     }
     lua_pop(L, 1);
 
+    type = lua_getfield(L, 2, "nodes");
+    if (type == LUA_TTABLE && widget->type() == Tree::Type()) {
+      TreeNodes nodes;
+      parse_tree_nodes(L, -1, nodes);
+      static_cast<Tree*>(widget)->model().setChildren(nullptr, std::move(nodes));
+    }
+    lua_pop(L, 1);
+
+    type = lua_getfield(L, 2, "width");
+    if (type == LUA_TNUMBER && widget->type() == Tree::Type()) {
+      static_cast<Tree*>(widget)->setPreferredWidth(lua_tointeger(L, -1) * ui::guiscale());
+      relayout = true;
+    }
+    lua_pop(L, 1);
+
+    if (dlg->tab && widget == dlg->tab->sidePanel()) {
+      auto panel = static_cast<SidePanel*>(widget);
+      if (lua_getfield(L, 2, "side") != LUA_TNIL) {
+        const int side = get_panel_side(L, -1);
+        if (side != panel->side()) {
+          panel->setSide(side);
+          movePanel = true;
+        }
+      }
+      lua_pop(L, 1);
+      if (lua_getfield(L, 2, "width") != LUA_TNIL) {
+        const int width = lua_tointeger(L, -1);
+        if (width != panel->width()) {
+          panel->setWidth(width);
+          movePanel = true;
+        }
+      }
+      lua_pop(L, 1);
+    }
+
+    type = lua_getfield(L, 2, "sprite");
+    if (type != LUA_TNIL && dlg->tab && widget == dlg->tab->editorSlot()) {
+      dlg->tab->setDocument(get_editor_doc(L, -1));
+      relayout = true;
+    }
+    lua_pop(L, 1);
+
     // TODO shades mode? file title / open / save / filetypes? on* events?
 
     // Relayout only if the the dialog window is not being resized.
     // This is due to the possibility of a script calling a method
     // to modify dialog's properties (which might generate a relayout)
     // during an ongoing resize event.
-    if (relayout && !dlg->window.isResizing()) {
+    if (movePanel) {
+      update_side_panel(dlg);
+    }
+    else if (relayout && dlg->tab && dlg->tab->sidePanel()) {
+      dlg->tab->sidePanel()->layout();
+      dlg->tab->sidePanel()->invalidate();
+    }
+
+    if (relayout && dlg->tab) {
+      dlg->tab->layout();
+      dlg->tab->invalidate();
+    }
+    else if (relayout && !dlg->window.isResizing()) {
       gfx::Rect prelayoutBounds = dlg->window.bounds();
       dlg->window.layout();
 
@@ -1806,6 +2259,8 @@ int Dialog_repaint(lua_State* L)
   auto dlg = get_obj<Dialog>(L, 1);
   std::stack<ui::Widget*> widgets;
   widgets.push(dlg->window.grid());
+  if (dlg->tab && dlg->tab->sidePanel())
+    widgets.push(dlg->tab->sidePanel());
 
   while (!widgets.empty()) {
     auto child = widgets.top();
@@ -1900,6 +2355,18 @@ int Dialog_get_data(lua_State* L)
         else if (auto tabs = dynamic_cast<const app::script::Tabs*>(widget)) {
           std::string tabStr = tabs->tabId(tabs->selectedTab());
           lua_pushstring(L, tabStr.c_str());
+        }
+        else if (widget->type() == Tree::Type()) {
+          if (const TreeNode* node = static_cast<const Tree*>(widget)->model().selected())
+            lua_pushstring(L, node->id.c_str());
+          else
+            lua_pushnil(L);
+        }
+        else if (dlg->tab && widget == dlg->tab->editorSlot()) {
+          if (Doc* doc = dlg->tab->document())
+            push_docobj(L, doc->sprite());
+          else
+            lua_pushnil(L);
         }
         else {
           lua_pushnil(L);
@@ -1997,6 +2464,12 @@ int Dialog_set_data(lua_State* L)
             tabs->selectTab(tabIndex);
           }
         }
+        else if (widget->type() == Tree::Type()) {
+          if (const char* id = lua_tostring(L, -1)) {
+            auto tree = static_cast<Tree*>(widget);
+            tree->model().setSelected(tree->model().findNode(id));
+          }
+        }
         break;
     }
 
@@ -2008,6 +2481,12 @@ int Dialog_set_data(lua_State* L)
 int Dialog_get_bounds(lua_State* L)
 {
   auto dlg = get_obj<Dialog>(L, 1);
+  // An open tab is where it shows in the main window while it's
+  // active, and nowhere while another tab is
+  if (dlg->tab && dlg->tab->parent()) {
+    push_new<gfx::Rect>(L, dlg->tab->isVisible() ? dlg->tab->bounds() : gfx::Rect());
+    return 1;
+  }
   if (!dlg->window.isVisible() && dlg->window.bounds().isEmpty() && dlg->window.isAutoRemap()) {
     dlg->window.remapWindow();
     dlg->window.centerWindow(dlg->parentDisplay());
@@ -2076,9 +2555,14 @@ const luaL_Reg Dialog_methods[] = {
   { "shades",    Dialog_shades    },
   { "file",      Dialog_file      },
   { "canvas",    Dialog_canvas    },
+  { "tree",      Dialog_tree      },
+  { "editor",    Dialog_editor    },
+  { "panel",     Dialog_panel     },
+  { "splitter",  Dialog_splitter  },
   { "tab",       Dialog_tab       },
   { "endtabs",   Dialog_endtabs   },
   { "modify",    Dialog_modify    },
+  { "modifyNode", Dialog_modifyNode },
   { "repaint",   Dialog_repaint   },
   { nullptr,     nullptr          }
 };
@@ -2105,10 +2589,24 @@ void register_dialog_class(lua_State* L)
 // close all opened Dialogs before closing the UI
 void close_all_dialogs()
 {
-  for (Dialog* dlg : all_dialogs) {
-    ASSERT(dlg);
-    if (dlg)
-      dlg->window.closeWindow(nullptr);
+  // An onclose can open or end dialogs, which changes the list, so the
+  // dialogs that are left are closed again until each one was closed.
+  // The passes are limited for an onclose that always opens another.
+  for (int pass = 0; pass < 16; ++pass) {
+    std::vector<Dialog*> dialogs;
+    for (Dialog* dlg : all_dialogs) {
+      if (!dlg->closedAtExit)
+        dialogs.push_back(dlg);
+    }
+    if (dialogs.empty())
+      break;
+
+    for (Dialog* dlg : dialogs) {
+      if (std::find(all_dialogs.begin(), all_dialogs.end(), dlg) != all_dialogs.end()) {
+        dlg->closedAtExit = true;
+        dlg->window.closeWindow(nullptr);
+      }
+    }
   }
 }
 

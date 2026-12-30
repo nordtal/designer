@@ -228,6 +228,7 @@ if(ENABLE_SCRIPTING)
     script/pixel_color_object.cpp
     script/plugin_class.cpp
     script/point_class.cpp
+    script/process_class.cpp
     script/preferences_object.cpp
     script/properties_class.cpp
     script/range_class.cpp
@@ -235,6 +236,7 @@ if(ENABLE_SCRIPTING)
     script/require.cpp
     script/script_input_chain.cpp
     script/security.cpp
+    script/trust.cpp
     script/selection_class.cpp
     script/site_class.cpp
     script/size_class.cpp
@@ -250,10 +252,12 @@ if(ENABLE_SCRIPTING)
     script/tilesets_class.cpp
     script/timer_class.cpp
     script/tool_class.cpp
+    script/tree_widget.cpp
     script/uuid_class.cpp
     script/values.cpp
     script/version_class.cpp
     script/window_class.cpp
+    script/workspace_tab.cpp
     shell.cpp
     ui/devconsole_view.cpp)
 endif()
@@ -565,6 +569,7 @@ target_sources(app-lib PRIVATE
   i18n/xml_translator.cpp
   ini_file.cpp
   job.cpp
+  kiosk.cpp
   launcher.cpp
   load_matrix.cpp
   log.cpp
@@ -581,6 +586,7 @@ target_sources(app-lib PRIVATE
   res/resources_loader.cpp
   resource_finder.cpp
   restore_visible_layers.cpp
+  settings_import.cpp
   shade.cpp
   site.cpp
   snap_to_grid.cpp
@@ -688,6 +694,7 @@ target_sources(app-lib PRIVATE
   ui/search_entry.cpp
   ui/select_shortcut.cpp
   ui/selection_mode_field.cpp
+  ui/side_panel.cpp
   ui/skin/skin_part.cpp
   ui/skin/skin_property.cpp
   ui/skin/skin_slider_property.cpp
@@ -747,7 +754,6 @@ endif()
 
 if(WIN32)
   target_sources(app-lib PRIVATE
-    win/file_associations.cpp
     win/thumbnails.cpp)
 endif()
 

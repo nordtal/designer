@@ -33,6 +33,7 @@
 #include "app/ui/main_menu_bar.h"
 #include "app/ui/notifications.h"
 #include "app/ui/preview_editor.h"
+#include "app/ui/side_panel.h"
 #include "app/ui/skin/skin_property.h"
 #include "app/ui/skin/skin_theme.h"
 #include "app/ui/status_bar.h"
@@ -47,6 +48,7 @@
 #include "os/system.h"
 #include "ui/app_state.h"
 #include "ui/drag_event.h"
+#include "ui/manager.h"
 #include "ui/message.h"
 #include "ui/splitter.h"
 #include "ui/system.h"
@@ -63,6 +65,9 @@ using namespace ui;
 static constexpr const char* kLegacyLayoutMainWindowSection = "layout:main_window";
 static constexpr const char* kLegacyLayoutTimelineSplitter = "timeline_splitter";
 static constexpr const char* kLegacyLayoutColorBarSplitter = "color_bar_splitter";
+
+// The most share of the window's width that a side panel takes
+static constexpr double kSidePanelShare = 0.6;
 
 class ScreenScalePanic : public INotificationDelegate {
 public:
@@ -177,11 +182,30 @@ void MainWindow::initialize()
   m_dock->top()->center()->dock(ui::BOTTOM, m_tabsBar.get());
   m_dock->top()->center()->dock(ui::CENTER, m_menuBar.get());
 
-  m_dock->dock(ui::CENTER, m_customizableDockPlaceholder.get());
+  // The side panel docks beside the customizable layout, with a
+  // splitter of the layout's colour between them
+  m_panelDock = m_dock->center();
+  m_panelDock->dock(ui::CENTER, m_customizableDockPlaceholder.get());
+  // In a narrow window the panel gives up width, so the colour bar
+  // and the editor stay in the window
+  m_panelDock->setMaxShare(ui::LEFT, kSidePanelShare);
+  m_panelDock->setMaxShare(ui::RIGHT, kSidePanelShare);
 
   // After the user resizes the dock we save the updated layout
   m_saveDockLayoutConn = m_customizableDock->UserResizedDock.connect(&MainWindow::saveActiveLayout,
                                                                      this);
+
+  // The side panel follows the colour bar to the other side, and
+  // keeps the width the user gives it
+  m_customizedDockConn = m_customizableDock->UserResizedDock.connect([this] { updateSidePanel(); });
+  m_sidePanelResizeConn = m_panelDock->UserResizedDock.connect([this] {
+    // The width the user dragged to, not the narrower one that a
+    // narrow window shows, which a click alone would keep
+    if (m_sidePanel) {
+      const int side = m_panelDock->whichSideChildIsDocked(m_sidePanel);
+      m_sidePanel->setWidth(m_panelDock->getUserDefinedSizeAtSide(side).w / guiscale());
+    }
+  });
 
   // Reconfigure workspace when the timeline position is changed.
   auto& pref = Preferences::instance();
@@ -205,8 +229,12 @@ MainWindow::~MainWindow()
   m_timelineResizeConn.disconnect();
   m_colorBarResizeConn.disconnect();
   m_saveDockLayoutConn.disconnect();
+  m_customizedDockConn.disconnect();
+  m_sidePanelResizeConn.disconnect();
 
   m_dock->resetDocks();
+  m_panelDock = nullptr;
+  m_sidePanel = nullptr;
   m_customizableDock->resetDocks();
 
   // Leaving them in can cause crashes when cleaning up.
@@ -258,7 +286,8 @@ void MainWindow::onLanguageChange()
 
 DocView* MainWindow::getDocView()
 {
-  return dynamic_cast<DocView*>(m_workspace->activeView());
+  WorkspaceView* view = m_workspace->activeView();
+  return (view ? view->docView() : nullptr);
 }
 
 HomeView* MainWindow::getHomeView()
@@ -478,12 +507,67 @@ void MainWindow::loadUserLayout(const Layout* layout)
     setDefaultLayout();
   }
 
+  updateSidePanel();
   this->layout();
 }
 
 void MainWindow::setCustomizeDock(bool enable)
 {
   m_customizableDock->setCustomizing(enable);
+}
+
+void MainWindow::updateSidePanel()
+{
+  if (!m_panelDock || !m_workspace)
+    return;
+
+  SidePanel* panel = nullptr;
+  if (m_mode == NormalMode) {
+    if (WorkspaceView* view = m_workspace->activeView())
+      panel = view->sidePanel();
+  }
+
+  if (m_sidePanel)
+    undockSidePanel();
+  m_sidePanel = panel;
+
+  if (panel) {
+    // Outside the colour bar, wherever the layout docks it
+    const bool mirrored = (Dock::GetSide(m_colorBar.get()) == ui::RIGHT);
+    const int side = ((panel->side() == ui::LEFT) != mirrored ? ui::LEFT : ui::RIGHT);
+    gfx::Size size(panel->width() * guiscale(), 0);
+    if (size.w <= 0)
+      size.w = panel->sizeHint().w;
+    m_panelDock->dock(side, panel, size);
+  }
+
+  layout();
+  invalidate();
+}
+
+void MainWindow::removeSidePanel(SidePanel* panel)
+{
+  if (m_sidePanel == panel) {
+    undockSidePanel();
+    m_sidePanel = nullptr;
+  }
+}
+
+void MainWindow::undockSidePanel()
+{
+  // No focus, mouse or capture stays on a widget that leaves the window
+  if (auto* man = manager()) {
+    auto inPanel = [this](ui::Widget* widget) {
+      return widget && (widget == m_sidePanel || widget->hasAncestor(m_sidePanel));
+    };
+    if (inPanel(man->getFocus()))
+      man->freeFocus();
+    if (inPanel(man->getMouse()))
+      man->freeMouse();
+    if (inPanel(man->getCapture()))
+      man->freeCapture();
+  }
+  m_panelDock->undock(m_sidePanel);
 }
 
 void MainWindow::dataRecoverySessionsAreReady()
@@ -508,6 +592,8 @@ void MainWindow::onInitTheme(ui::InitThemeEvent& ev)
 
   auto* theme = static_cast<skin::SkinTheme*>(this->theme());
   m_dock->setBgColor(theme->colors.windowFace());
+  if (m_panelDock)
+    m_panelDock->setBgColor(theme->colors.workspace());
   m_customizableDock->setBgColor(theme->colors.workspace());
 }
 
@@ -600,7 +686,8 @@ void MainWindow::onDrop(ui::DragEvent& e)
 
 bool MainWindow::isTabModified(Tabs* tabs, TabView* tabView)
 {
-  if (DocView* docView = dynamic_cast<DocView*>(tabView)) {
+  auto view = dynamic_cast<WorkspaceView*>(tabView);
+  if (DocView* docView = (view ? view->docView() : nullptr)) {
     Doc* document = docView->document();
     return document->isModified();
   }
@@ -686,7 +773,8 @@ void MainWindow::onTabsContainerDoubleClicked(Tabs* tabs)
 void MainWindow::onMouseOverTab(Tabs* tabs, TabView* tabView)
 {
   // Note: tabView can be NULL
-  if (DocView* docView = dynamic_cast<DocView*>(tabView))
+  auto view = dynamic_cast<WorkspaceView*>(tabView);
+  if (DocView* docView = (view ? view->docView() : nullptr))
     m_statusBar->showDefaultText(docView->document());
   else if (tabView)
     m_statusBar->setStatusText(0, tabView->getTabText());
@@ -767,7 +855,7 @@ void MainWindow::configureWorkspaceLayout()
     m_contextBar->updateForActiveTool();
   }
 
-  layout();
+  updateSidePanel();
 }
 
 void MainWindow::saveTimelineConfiguration()

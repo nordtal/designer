@@ -19,6 +19,7 @@
 #include "app/crash/data_recovery.h"
 #include "app/doc.h"
 #include "app/ini_file.h"
+#include "app/kiosk.h"
 #include "app/modules/gfx.h"
 #include "app/modules/gui.h"
 #include "app/modules/palettes.h"
@@ -95,6 +96,11 @@ protected:
   LayoutIO* onGetLayoutIO() override { return this; }
   void onNewDisplayConfiguration(Display* display) override;
   bool onEnqueueMouseDown(MouseMessage* mouseMsg) override;
+
+  // The kiosk refuses every drag, with the no-drop cursor
+  void dragEnter(os::DragEvent& ev) override;
+  void drag(os::DragEvent& ev) override;
+  void drop(os::DragEvent& ev) override;
 
   // LayoutIO implementation
   std::string loadLayout(Widget* widget) override;
@@ -474,6 +480,32 @@ void defer_invalid_rect(const gfx::Rect& rc)
 //////////////////////////////////////////////////////////////////////
 // Manager event handler.
 
+void CustomizedGuiManager::dragEnter(os::DragEvent& ev)
+{
+  if (kiosk::active())
+    ev.dropResult(os::DropOperation::None);
+  else
+    ui::Manager::dragEnter(ev);
+}
+
+void CustomizedGuiManager::drag(os::DragEvent& ev)
+{
+  if (kiosk::active())
+    ev.dropResult(os::DropOperation::None);
+  else
+    ui::Manager::drag(ev);
+}
+
+void CustomizedGuiManager::drop(os::DragEvent& ev)
+{
+  if (kiosk::active()) {
+    ev.dropResult(os::DropOperation::None);
+    ev.acceptDrop(false);
+  }
+  else
+    ui::Manager::drop(ev);
+}
+
 bool CustomizedGuiManager::onProcessMessage(Message* msg)
 {
 #ifdef ENABLE_STEAM
@@ -496,6 +528,10 @@ bool CustomizedGuiManager::onProcessMessage(Message* msg)
       break;
 
     case kDropFilesMessage:
+      // The kiosk takes no dropped files
+      if (kiosk::active())
+        break;
+
       // Files are processed only when the main window is the current
       // window running.
       //
