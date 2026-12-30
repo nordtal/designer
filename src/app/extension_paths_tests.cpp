@@ -203,14 +203,33 @@ TEST(ExtensionPaths, FailedExtractionDoesNotDeleteThroughPreExistingSymlink)
   EXPECT_THROW(extract_extension_archive((dir / "ext.zip").string(), info), std::exception);
   EXPECT_FALSE(fs::exists(dir / "dst" / "a.lua"));
   ASSERT_TRUE(fs::is_regular_file(dir / "outside" / "victim.txt"));
-  std::ifstream in(dir / "outside" / "victim.txt", std::ios::binary);
-  std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-  EXPECT_EQ("keep", content);
+  {
+    std::ifstream in(dir / "outside" / "victim.txt", std::ios::binary);
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    EXPECT_EQ("keep", content);
+  }
+
+  // dstPath itself being a symlink with a trailing separator must also fail safely
+  fs::create_directory_symlink(dir / "outside", dir / "dst-link");
+  {
+    const std::string zip = make_zip_entries({ { "victim.txt", "overwrite" } });
+    std::ofstream(dir / "ext-root.zip", std::ios::binary).write(zip.data(), zip.size());
+  }
+  ExtensionInfo rootLinkInfo;
+  rootLinkInfo.dstPath = (dir / "dst-link").string() + "/";
+  EXPECT_THROW(extract_extension_archive((dir / "ext-root.zip").string(), rootLinkInfo),
+               std::exception);
+  ASSERT_TRUE(fs::is_regular_file(dir / "outside" / "victim.txt"));
+  {
+    std::ifstream in(dir / "outside" / "victim.txt", std::ios::binary);
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    EXPECT_EQ("keep", content);
+  }
   fs::remove_all(dir);
 }
 
 // Stripping info.commonPath cannot turn an archive entry into a rooted
-// path or delete existing files outside dstPath during rollback
+// or traversal path, nor delete existing files outside dstPath on rollback
 TEST(ExtensionPaths, CommonPathStripCannotEscapeOrDeleteOutside)
 {
   namespace fs = std::filesystem;
@@ -222,26 +241,60 @@ TEST(ExtensionPaths, CommonPathStripCannotEscapeOrDeleteOutside)
   {
     std::ofstream(victim, std::ios::binary) << "keep";
   }
+
+  // Case 1: rooted entry after commonPath strip as first entry into non-existent dstPath
+  {
+    const std::string zip = make_zip_entries({ { "pkg/" + victim.string(), "escape" } }, false);
+    std::ofstream(dir / "ext-first.zip", std::ios::binary).write(zip.data(), zip.size());
+  }
+  {
+    ExtensionInfo info;
+    info.commonPath = "pkg/";
+    info.dstPath = (dir / "fresh-dst-1").string();
+    EXPECT_THROW(extract_extension_archive((dir / "ext-first.zip").string(), info), std::exception);
+    EXPECT_FALSE(fs::exists(dir / "fresh-dst-1"));
+    ASSERT_TRUE(fs::is_regular_file(victim));
+    std::ifstream in(victim, std::ios::binary);
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    EXPECT_EQ("keep", content);
+  }
+
+  // Case 2: rooted entry after an earlier valid entry rolls back newly created files cleanly
   {
     const std::string zip = make_zip_entries(
       {
         { "pkg/nested/a.lua", "--" },
         { "pkg/" + victim.string(), "escape" },
       },
-      true);
-    std::ofstream(dir / "ext.zip", std::ios::binary).write(zip.data(), zip.size());
+      false);
+    std::ofstream(dir / "ext-second.zip", std::ios::binary).write(zip.data(), zip.size());
+  }
+  {
+    ExtensionInfo info;
+    info.commonPath = "pkg/";
+    info.dstPath = (dir / "fresh-dst-2").string();
+    EXPECT_THROW(extract_extension_archive((dir / "ext-second.zip").string(), info),
+                 std::exception);
+    EXPECT_TRUE(fs::is_empty(dir / "fresh-dst-2"));
+    ASSERT_TRUE(fs::is_regular_file(victim));
+    std::ifstream in(victim, std::ios::binary);
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    EXPECT_EQ("keep", content);
   }
 
-  ExtensionInfo info;
-  info.commonPath = "pkg/";
-  info.dstPath = (dir / "fresh-dst").string();
-  EXPECT_THROW(extract_extension_archive((dir / "ext.zip").string(), info), std::exception);
-  EXPECT_FALSE(fs::exists(dir / "fresh-dst" / "nested" / "a.lua"));
-  EXPECT_FALSE(fs::exists(dir / "fresh-dst" / "nested"));
-  ASSERT_TRUE(fs::is_regular_file(victim));
-  std::ifstream in(victim, std::ios::binary);
-  std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-  EXPECT_EQ("keep", content);
+  // Case 3: relative traversal created by stripping commonPath without trailing separator
+  {
+    const std::string zip = make_zip_entries({ { "a../victim.txt", "escape" } }, false);
+    std::ofstream(dir / "ext-rel.zip", std::ios::binary).write(zip.data(), zip.size());
+  }
+  {
+    ExtensionInfo info;
+    info.commonPath = "a";
+    info.dstPath = (dir / "fresh-dst-3").string();
+    EXPECT_THROW(extract_extension_archive((dir / "ext-rel.zip").string(), info), std::exception);
+    EXPECT_FALSE(fs::exists(dir / "victim.txt"));
+    EXPECT_FALSE(fs::exists(dir / "fresh-dst-3"));
+  }
   fs::remove_all(dir);
 }
 
